@@ -1,0 +1,1246 @@
+//! The code view: a file tree, tabs and a text editor that can be opened over any chat
+//! with ctrl+e or `/code`, or on its own with `noname code [path]`.
+
+pub mod buf;
+pub mod hl;
+pub mod tree;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+
+use crate::pal::{BASE, CY, FA, FG, GR, L2, LI, MU, PE, RD, WH};
+use crate::{K, Ke, M, st};
+use buf::{Buf, col};
+use hl::{Carry, Tok};
+use tree::{Git, Tree};
+
+/// Width of the file tree when it is shown.
+const TREEW: u16 = 30;
+/// How often open files are checked for changes on disk.
+const POLL: Duration = Duration::from_millis(400);
+/// How often the git marks are refreshed.
+const GPOLL: Duration = Duration::from_secs(3);
+
+/// What the code view asks the app to do after a key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Out {
+    /// Nothing for the app to do.
+    Stay,
+    /// Go back to the chat.
+    Close,
+    /// Quit noname (only on its own, `noname code`).
+    Quit,
+    /// Put this text into the chat input and go back to the chat.
+    Send(String),
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Focus {
+    Tree,
+    Edit,
+}
+
+enum Prompt {
+    Open {
+        q: String,
+        hits: Vec<String>,
+        sel: usize,
+    },
+    Find(String),
+    Goto(String),
+}
+
+/// State of the code view; it lives as long as noname runs, so files, cursors and the tree stay as they were.
+pub struct Code {
+    tree: Tree,
+    tabs: Vec<Buf>,
+    act: usize,
+    focus: Focus,
+    side: bool,
+    prompt: Option<Prompt>,
+    help: bool,
+    msg: Option<(String, Instant)>,
+    clip: String,
+    files: Option<Vec<String>>,
+    git: HashMap<PathBuf, Git>,
+    grx: Option<Receiver<HashMap<PathBuf, Git>>>,
+    gt: Option<Instant>,
+    pt: Instant,
+    last_q: String,
+    confirm: Option<&'static str>,
+    solo: bool,
+    view: (usize, usize),
+    hits: Hits,
+    hc: std::cell::RefCell<HashMap<PathBuf, Vec<Carry>>>,
+}
+
+/// Clears `r` and draws a framed panel titled `t`; returns the area inside the frame.
+fn panel(f: &mut Frame, r: Rect, t: &str) -> Rect {
+    use ratatui::widgets::{Block, BorderType, Clear};
+    f.render_widget(Clear, r);
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(st(FA()))
+        .title(ratatui::text::Span::styled(
+            format!(" {t} "),
+            st(LI()).add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::new().bg(BASE()));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    inner
+}
+
+#[derive(Default, Clone, Copy)]
+struct Hits {
+    tree: Rect,
+    tabs: Rect,
+    text: Rect,
+    gut: u16,
+}
+
+impl Code {
+    /// A code view rooted at `root`; `solo` means it runs without a chat (`noname code`).
+    pub fn new(root: &Path, solo: bool) -> Code {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        Code {
+            tree: Tree::new(&root),
+            tabs: Vec::new(),
+            act: 0,
+            focus: Focus::Tree,
+            side: true,
+            prompt: None,
+            help: false,
+            msg: None,
+            clip: String::new(),
+            files: None,
+            git: HashMap::new(),
+            grx: None,
+            gt: None,
+            pt: Instant::now(),
+            last_q: String::new(),
+            confirm: None,
+            solo,
+            view: (1, 1),
+            hits: Hits::default(),
+            hc: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
+    pub fn open(&mut self, p: &Path) {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
+            self.act = i;
+        } else {
+            match Buf::open(&p) {
+                Ok(b) => {
+                    self.tabs.push(b);
+                    self.act = self.tabs.len() - 1;
+                    if self.tabs[self.act].ro {
+                        self.say("not valid UTF-8, opened read-only");
+                    }
+                }
+                Err(e) => {
+                    self.say(format!("cannot open {}: {e}", self.rel(&p)));
+                    return;
+                }
+            }
+        }
+        self.focus = Focus::Edit;
+        self.tree.reveal(&p);
+    }
+
+    /// Shows `m` in the status line for a few seconds.
+    pub fn say(&mut self, m: impl Into<String>) {
+        self.msg = Some((m.into(), Instant::now()));
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.tree.root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    fn cur(&mut self) -> Option<&mut Buf> {
+        self.tabs.get_mut(self.act)
+    }
+
+    /// Whether any open file has unsaved changes.
+    pub fn dirty(&self) -> bool {
+        self.tabs.iter().any(|b| b.dirty)
+    }
+
+    /// Checks open files for changes on disk and refreshes the git marks; call it every frame.
+    pub fn tick(&mut self) {
+        if let Some(rx) = &self.grx
+            && let Ok(m) = rx.try_recv()
+        {
+            self.git = m;
+            self.grx = None;
+        }
+        if self.grx.is_none() && self.gt.is_none_or(|t| t.elapsed() >= GPOLL) {
+            self.gt = Some(Instant::now());
+            let (tx, rx) = channel();
+            let root = self.tree.root.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(tree::status(&root));
+            });
+            self.grx = Some(rx);
+        }
+        if self.pt.elapsed() < POLL {
+            return;
+        }
+        self.pt = Instant::now();
+        let h = self.view.0;
+        let mut said = None;
+        for (i, b) in self.tabs.iter_mut().enumerate() {
+            if !b.disk_changed() {
+                continue;
+            }
+            if b.dirty {
+                if !b.stale {
+                    b.stale = true;
+                    said = Some(format!(
+                        "{} changed on disk  ·  ctrl+r loads it and drops your edits",
+                        b.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default()
+                    ));
+                }
+            } else if b.reload() {
+                self.hc.borrow_mut().remove(&b.path);
+                if let Some((a, _)) = b.chg
+                    && i == self.act
+                    && (a < b.top || a >= b.top + h)
+                {
+                    b.top = a.saturating_sub(h / 3);
+                }
+                b.clamp();
+                said = Some(format!(
+                    "{} changed on disk, reloaded",
+                    b.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy())
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        if let Some(m) = said {
+            self.say(m);
+        }
+    }
+
+    /// Tells the view the size of the screen it gets, so scrolling keeps the cursor visible.
+    pub fn fit(&mut self, w: u16, h: u16) {
+        let tw = if self.side { TREEW.min(w / 3) } else { 0 };
+        let rows = usize::from(h.saturating_sub(2));
+        let n = self.tabs.get(self.act).map_or(1, |b| b.l.len());
+        let gut = n.to_string().len() + 3;
+        let cols = usize::from(w.saturating_sub(tw)).saturating_sub(gut + 1);
+        self.view = (rows.max(1), cols.max(1));
+    }
+
+    fn follow(&mut self) {
+        let (h, w) = self.view;
+        if let Some(b) = self.cur() {
+            b.follow(h, w);
+        }
+    }
+
+    /// Inserts pasted text at the cursor, or into the open prompt.
+    pub fn paste(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(p) = &mut self.prompt {
+            let one = s.lines().next().unwrap_or("");
+            match p {
+                Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) => q.push_str(one),
+            }
+            self.requery();
+            return;
+        }
+        if self.focus == Focus::Edit {
+            if let Some(b) = self.cur() {
+                b.insert(&s);
+            }
+            self.follow();
+        }
+    }
+
+    fn requery(&mut self) {
+        if let Some(Prompt::Open { q, hits, sel }) = &mut self.prompt {
+            let fs = self
+                .files
+                .get_or_insert_with(|| tree::files(&self.tree.root));
+            let mut v: Vec<(i64, &String)> = fs
+                .iter()
+                .filter_map(|f| tree::score(f, q).map(|s| (s, f)))
+                .collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            *hits = v.into_iter().take(200).map(|(_, f)| f.clone()).collect();
+            *sel = 0;
+        }
+    }
+
+    /// Handles a key and says what the app should do next.
+    pub fn key(&mut self, k: Ke) -> Out {
+        let ct = k.modifiers.contains(M::CONTROL);
+        let sh = k.modifiers.contains(M::SHIFT);
+        let al = k.modifiers.contains(M::ALT);
+        if !matches!(k.code, K::Char('w' | 'q') if ct) {
+            self.confirm = None;
+        }
+        if self.help {
+            self.help = false;
+            return Out::Stay;
+        }
+        if self.prompt.is_some() {
+            self.pkey(k);
+            return Out::Stay;
+        }
+        match k.code {
+            K::F(1) => self.help = true,
+            K::Char('q') if ct => {
+                if self.solo && self.dirty() && self.confirm != Some("quit") {
+                    self.confirm = Some("quit");
+                    self.say("unsaved changes  ·  ctrl+q again quits without saving");
+                    return Out::Stay;
+                }
+                return if self.solo { Out::Quit } else { Out::Close };
+            }
+            K::Esc if !self.solo && self.focus == Focus::Tree => return Out::Close,
+            K::Char('b') if ct => {
+                self.side = !self.side || self.tabs.is_empty();
+                self.focus = if self.side { Focus::Tree } else { Focus::Edit };
+            }
+            K::Char('p') if ct => {
+                self.prompt = Some(Prompt::Open {
+                    q: String::new(),
+                    hits: Vec::new(),
+                    sel: 0,
+                });
+                self.files = None;
+                self.requery();
+            }
+            K::Char('f') if ct && !self.tabs.is_empty() => {
+                self.prompt = Some(Prompt::Find(self.last_q.clone()));
+            }
+            K::Char('g') if ct && !self.tabs.is_empty() => {
+                self.prompt = Some(Prompt::Goto(String::new()));
+            }
+            K::Char('w') if ct => self.close_tab(),
+            K::PageUp if ct => self.cycle(/* fwd = */ false),
+            K::PageDown if ct => self.cycle(/* fwd = */ true),
+            K::Char(',') if al => self.cycle(/* fwd = */ false),
+            K::Char('.') if al => self.cycle(/* fwd = */ true),
+            K::Char('s') if ct => self.save(),
+            K::Char('r') if ct => {
+                let h = self.view.0;
+                if let Some(b) = self.cur()
+                    && b.reload()
+                {
+                    b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
+                    b.clamp();
+                }
+                self.say("loaded from disk");
+            }
+            K::Char('l') if ct && !self.solo => {
+                if let Some(t) = self.snippet() {
+                    return Out::Send(t);
+                }
+            }
+            _ => match self.focus {
+                Focus::Tree => self.tkey(k),
+                Focus::Edit => self.ekey(k, ct, sh, al),
+            },
+        }
+        Out::Stay
+    }
+
+    fn cycle(&mut self, fwd: bool) {
+        let n = self.tabs.len();
+        if n > 0 {
+            self.act = if fwd {
+                (self.act + 1) % n
+            } else {
+                (self.act + n - 1) % n
+            };
+            self.focus = Focus::Edit;
+            let p = self.tabs[self.act].path.clone();
+            self.tree.reveal(&p);
+        }
+    }
+
+    fn close_tab(&mut self) {
+        let Some(b) = self.tabs.get(self.act) else {
+            return;
+        };
+        if b.dirty && self.confirm != Some("close") {
+            self.confirm = Some("close");
+            self.say("unsaved changes  ·  ctrl+w again closes without saving");
+            return;
+        }
+        let b = self.tabs.remove(self.act);
+        self.hc.borrow_mut().remove(&b.path);
+        self.act = self.act.min(self.tabs.len().saturating_sub(1));
+        if self.tabs.is_empty() {
+            self.focus = Focus::Tree;
+            self.side = true;
+        }
+    }
+
+    fn save(&mut self) {
+        let force = self.confirm == Some("save");
+        let Some(b) = self.tabs.get_mut(self.act) else {
+            return;
+        };
+        let name = b
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match b.save(force) {
+            Ok(()) => {
+                self.hc.borrow_mut().remove(&b.path);
+                self.say(format!("saved {name}"));
+                self.gt = None;
+            }
+            Err(e) if e.to_string() == "changed on disk" => {
+                self.confirm = Some("save");
+                self.say(format!(
+                    "{name} changed on disk  ·  ctrl+s again overwrites it"
+                ));
+            }
+            Err(e) => self.say(format!("not saved: {e}")),
+        }
+    }
+
+    fn snippet(&mut self) -> Option<String> {
+        let root = self.tree.root.clone();
+        let b = self.tabs.get(self.act)?;
+        let rel = b
+            .path
+            .strip_prefix(&root)
+            .unwrap_or(&b.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Some((a, z)) = b.sel() else {
+            return Some(format!("@{rel} "));
+        };
+        let z = if z.1 == 0 && z.0 > a.0 {
+            (z.0 - 1, b.len(z.0 - 1))
+        } else {
+            z
+        };
+        let body = b.l[a.0..=z.0].join("\n");
+        Some(format!(
+            "{rel} lines {}-{}:\n```{}\n{body}\n```\n",
+            a.0 + 1,
+            z.0 + 1,
+            if b.lang.name == "text" {
+                ""
+            } else {
+                b.lang.name
+            }
+        ))
+    }
+
+    fn pkey(&mut self, k: Ke) {
+        let sh = k.modifiers.contains(M::SHIFT);
+        let Some(p) = &mut self.prompt else {
+            return;
+        };
+        let q = match p {
+            Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) => q,
+        };
+        match k.code {
+            K::Esc => {
+                self.prompt = None;
+                return;
+            }
+            K::Backspace => {
+                q.pop();
+            }
+            K::Char(c) if !k.modifiers.contains(M::CONTROL) => q.push(c),
+            K::Up | K::Down => {
+                if let Some(Prompt::Open { hits, sel, .. }) = &mut self.prompt {
+                    let n = hits.len().max(1);
+                    *sel = if k.code == K::Up {
+                        (*sel + n - 1) % n
+                    } else {
+                        (*sel + 1) % n
+                    };
+                }
+                return;
+            }
+            K::Enter => {
+                match self.prompt.take() {
+                    Some(Prompt::Open { hits, sel, .. }) => {
+                        if let Some(f) = hits.get(sel) {
+                            let p = self.tree.root.join(f);
+                            self.open(&p);
+                        }
+                    }
+                    Some(Prompt::Find(q)) => {
+                        let found = self.cur().is_some_and(|b| b.find(&q, !sh));
+                        if !found {
+                            self.say(format!("not found: {q}"));
+                        }
+                        self.last_q = q.clone();
+                        self.prompt = Some(Prompt::Find(q));
+                        self.follow();
+                    }
+                    Some(Prompt::Goto(q)) => {
+                        if let Ok(n) = q.trim().parse::<usize>() {
+                            if let Some(b) = self.cur() {
+                                b.goto((n.saturating_sub(1), 0));
+                            }
+                            self.follow();
+                        }
+                    }
+                    None => {}
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.requery();
+    }
+
+    fn tkey(&mut self, k: Ke) {
+        let t = &mut self.tree;
+        let n = t.rows.len();
+        match k.code {
+            K::Up => t.sel = t.sel.saturating_sub(1),
+            K::Down => t.sel = (t.sel + 1).min(n.saturating_sub(1)),
+            K::PageUp => t.sel = t.sel.saturating_sub(self.view.0),
+            K::PageDown => t.sel = (t.sel + self.view.0).min(n.saturating_sub(1)),
+            K::Home => t.sel = 0,
+            K::End => t.sel = n.saturating_sub(1),
+            K::Left => t.left(),
+            K::Enter | K::Right | K::Char(' ') => {
+                if let Some(p) = t.enter() {
+                    self.open(&p);
+                }
+            }
+            K::Tab if !self.tabs.is_empty() => self.focus = Focus::Edit,
+            _ => {}
+        }
+    }
+
+    fn ekey(&mut self, k: Ke, ct: bool, sh: bool, al: bool) {
+        if k.code == K::Esc {
+            if self.tabs.get(self.act).is_some_and(|b| b.anc.is_some()) {
+                if let Some(b) = self.cur() {
+                    b.anc = None;
+                }
+            } else if self.side {
+                self.focus = Focus::Tree;
+            }
+            return;
+        }
+        let h = self.view.0;
+        let Some(b) = self.tabs.get_mut(self.act) else {
+            return;
+        };
+        let mv = matches!(
+            k.code,
+            K::Left | K::Right | K::Up | K::Down | K::Home | K::End | K::PageUp | K::PageDown
+        );
+        if mv {
+            b.mark(sh);
+        }
+        match k.code {
+            K::Left if ct || al => b.word(/* right = */ false),
+            K::Right if ct || al => b.word(/* right = */ true),
+            K::Left => b.step(/* right = */ false),
+            K::Right => b.step(/* right = */ true),
+            K::Up => b.vert(/* down = */ false, 1),
+            K::Down => b.vert(/* down = */ true, 1),
+            K::PageUp => b.vert(/* down = */ false, h),
+            K::PageDown => b.vert(/* down = */ true, h),
+            K::Home if ct => b.moveto((0, 0)),
+            K::End if ct => {
+                let y = b.l.len() - 1;
+                b.moveto((y, b.len(y)));
+            }
+            K::Home => b.home(),
+            K::End => b.end(),
+            K::Char('z') if ct => {
+                b.undo(/* re = */ false);
+            }
+            K::Char('y') if ct => {
+                b.undo(/* re = */ true);
+            }
+            K::Char('a') if ct => b.all(),
+            K::Char('c' | 'x') if ct => {
+                let t = match b.sel() {
+                    Some((a, z)) => b.get(a, z),
+                    None => format!("{}\n", b.l[b.cur.0]),
+                };
+                if k.code == K::Char('x') {
+                    match b.sel() {
+                        Some((a, z)) => b.splice(a, z, ""),
+                        None => {
+                            let y = b.cur.0;
+                            if y + 1 < b.l.len() {
+                                b.splice((y, 0), (y + 1, 0), "");
+                            } else {
+                                let n = b.len(y);
+                                b.splice((y, 0), (y, n), "");
+                            }
+                        }
+                    }
+                }
+                let n = t.chars().count();
+                let sys = crate::copy(&t);
+                self.clip = t;
+                self.say(if sys {
+                    format!("copied {n} chars")
+                } else {
+                    format!("copied {n} chars inside noname (no system clipboard tool)")
+                });
+            }
+            K::Char('v') if ct => {
+                let t = match crate::img::clip() {
+                    crate::img::Clip::Text(t) => t,
+                    _ => self.clip.clone(),
+                };
+                self.paste(&t);
+                return;
+            }
+            K::Char('d') if ct => {
+                let y = b.cur.0;
+                let line = b.l[y].clone();
+                let n = b.len(y);
+                b.splice((y, n), (y, n), &format!("\n{line}"));
+                b.goto((y + 1, b.cur.1.min(n)));
+            }
+            K::Enter => b.newline(),
+            K::Tab => b.tab(),
+            K::BackTab => {
+                let y = b.cur.0;
+                let ind = b.l[y]
+                    .chars()
+                    .take_while(|c| *c == ' ')
+                    .count()
+                    .min(buf::TABW);
+                let ind = if b.l[y].starts_with('\t') { 1 } else { ind };
+                if ind > 0 {
+                    let x = b.cur.1;
+                    b.splice((y, 0), (y, ind), "");
+                    b.goto((y, x.saturating_sub(ind)));
+                }
+            }
+            K::Backspace => b.del(/* back = */ true),
+            K::Delete => b.del(/* back = */ false),
+            K::Char(c) if !ct && !al => b.insert(&c.to_string()),
+            _ => {}
+        }
+        self.follow();
+    }
+
+    /// Handles a mouse event: wheel scrolls, a click picks a tab, a tree row or a text position.
+    pub fn mouse(&mut self, m: MouseEvent) {
+        let hit = |r: Rect| r.contains(Position::new(m.column, m.row));
+        let hs = self.hits;
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                if hit(hs.tree) {
+                    let t = &mut self.tree;
+                    t.top = if up {
+                        t.top.saturating_sub(3)
+                    } else {
+                        (t.top + 3).min(t.rows.len().saturating_sub(1))
+                    };
+                } else if let Some(b) = self.tabs.get_mut(self.act) {
+                    b.top = if up {
+                        b.top.saturating_sub(3)
+                    } else {
+                        (b.top + 3).min(b.l.len().saturating_sub(1))
+                    };
+                }
+            }
+            MouseEventKind::Down(_) | MouseEventKind::Drag(_) => {
+                let drag = matches!(m.kind, MouseEventKind::Drag(_));
+                if hit(hs.tree) && !drag {
+                    let i = self.tree.top + usize::from(m.row - hs.tree.y);
+                    if i < self.tree.rows.len() {
+                        let again = self.tree.sel == i;
+                        self.tree.sel = i;
+                        self.focus = Focus::Tree;
+                        if (again || !self.tree.rows[i].dir)
+                            && let Some(p) = self.tree.enter()
+                        {
+                            self.open(&p);
+                        }
+                    }
+                } else if hit(hs.tabs) && !drag {
+                    let mut x = hs.tabs.x;
+                    for i in 0..self.tabs.len() {
+                        let w = u16::try_from(self.tab_label(i).chars().count() + 2)
+                            .unwrap_or(u16::MAX);
+                        if m.column < x + w {
+                            self.act = i;
+                            self.focus = Focus::Edit;
+                            break;
+                        }
+                        x += w;
+                    }
+                } else if hit(hs.text) {
+                    let Some(b) = self.tabs.get_mut(self.act) else {
+                        return;
+                    };
+                    let y = (b.top + usize::from(m.row - hs.text.y)).min(b.l.len() - 1);
+                    let c = b.left + usize::from(m.column.saturating_sub(hs.text.x + hs.gut));
+                    let p = (y, buf::idx(&b.l[y], c));
+                    if drag {
+                        if b.anc.is_none() {
+                            b.anc = Some(b.cur);
+                        }
+                        b.moveto(p);
+                    } else {
+                        b.goto(p);
+                    }
+                    self.focus = Focus::Edit;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tab_label(&self, i: usize) -> String {
+        let b = &self.tabs[i];
+        let n = b
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if b.dirty { format!("{n} ●") } else { n }
+    }
+
+    fn carries(&self, b: &Buf, upto: usize) -> Vec<Carry> {
+        let mut hc = self.hc.borrow_mut();
+        let v = hc.entry(b.path.clone()).or_default();
+        if b.dirty {
+            v.clear();
+        }
+        while v.len() <= upto.min(b.l.len()) {
+            let i = v.len();
+            let c = if i == 0 {
+                Carry::None
+            } else {
+                b.lang.line(&b.l[i - 1], v[i - 1]).1
+            };
+            v.push(c);
+        }
+        v[..=upto.min(b.l.len())].to_vec()
+    }
+
+    /// Draws the view over the whole frame; `chat` is a short state of the chat behind it.
+    pub fn draw(&mut self, f: &mut Frame, chat: &str) {
+        let a = f.area();
+        let buf = f.buffer_mut();
+        for y in a.top()..a.bottom() {
+            for x in a.left()..a.right() {
+                buf[(x, y)].reset();
+                buf[(x, y)].set_bg(BASE());
+            }
+        }
+        if a.width < 20 || a.height < 5 {
+            return;
+        }
+        let tw = if self.side { TREEW.min(a.width / 3) } else { 0 };
+        let body = Rect::new(a.x, a.y + 1, a.width, a.height - 2);
+        let tr = Rect::new(body.x, body.y, tw, body.height);
+        let ed = Rect::new(body.x + tw, body.y, a.width - tw, body.height);
+        self.hits.tree = tr;
+        self.hits.tabs = Rect::new(a.x + tw, a.y, a.width - tw, 1);
+        self.hits.text = ed;
+        self.draw_tabs(f, Rect::new(a.x, a.y, a.width, 1), tw);
+        if tw > 0 {
+            self.draw_tree(f, tr);
+        }
+        let cur = self.draw_text(f, ed);
+        self.draw_status(f, Rect::new(a.x, a.bottom() - 1, a.width, 1), chat);
+        if let Some(Prompt::Open { hits, sel, .. }) = &self.prompt {
+            let n = u16::try_from(hits.len().clamp(1, 12)).unwrap_or(12);
+            let w = (a.width * 2 / 3).max(40).min(a.width);
+            let h = (n + 2).min(a.height.saturating_sub(1));
+            let r = Rect::new(
+                a.x + (a.width - w) / 2,
+                a.bottom().saturating_sub(1 + h),
+                w,
+                h,
+            );
+            let r = panel(f, r, "open file");
+            let b = f.buffer_mut();
+            if hits.is_empty() {
+                b.set_stringn(
+                    r.x + 1,
+                    r.y,
+                    "no matching files",
+                    usize::from(r.width),
+                    st(FA()),
+                );
+            }
+            let n = usize::from(r.height);
+            let off = sel.saturating_sub(n.saturating_sub(1));
+            for (i, h) in hits.iter().enumerate().skip(off).take(n) {
+                let on = i == *sel;
+                let s = if on {
+                    st(WH()).add_modifier(Modifier::BOLD)
+                } else {
+                    st(MU())
+                };
+                let y = r.y + u16::try_from(i - off).unwrap_or(0);
+                b.set_stringn(r.x, y, if on { " › " } else { "   " }, 3, st(LI()));
+                b.set_stringn(r.x + 3, y, h, usize::from(r.width.saturating_sub(3)), s);
+            }
+        }
+        if self.help {
+            self.draw_help(f);
+        } else if let Some(p) = cur
+            && self.prompt.is_none()
+            && self.focus == Focus::Edit
+        {
+            f.set_cursor_position(p);
+        }
+    }
+
+    fn draw_tabs(&self, f: &mut Frame, r: Rect, tw: u16) {
+        let b = f.buffer_mut();
+        let name = self
+            .tree
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if tw > 0 {
+            b.set_stringn(
+                r.x + 1,
+                r.y,
+                &name,
+                usize::from(tw.saturating_sub(2)),
+                st(L2()).add_modifier(Modifier::BOLD),
+            );
+        }
+        let mut x = r.x + tw;
+        for i in 0..self.tabs.len() {
+            let l = format!(" {} ", self.tab_label(i));
+            let s = if i == self.act {
+                st(WH()).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                st(MU())
+            };
+            let (nx, _) = b.set_stringn(x, r.y, &l, usize::from(r.right().saturating_sub(x)), s);
+            x = nx;
+            if x >= r.right() {
+                break;
+            }
+        }
+        if self.tabs.is_empty() {
+            b.set_stringn(
+                x + 1,
+                r.y,
+                "no file open  ·  ctrl+p finds one",
+                usize::from(r.right().saturating_sub(x + 1)),
+                st(FA()),
+            );
+        }
+    }
+
+    fn draw_tree(&mut self, f: &mut Frame, r: Rect) {
+        let h = usize::from(r.height);
+        let t = &mut self.tree;
+        if t.sel < t.top {
+            t.top = t.sel;
+        } else if t.sel >= t.top + h {
+            t.top = t.sel + 1 - h;
+        }
+        let open: Vec<&PathBuf> = self.tabs.iter().map(|b| &b.path).collect();
+        let b = f.buffer_mut();
+        for (i, row) in self
+            .tree
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.tree.top)
+            .take(h)
+        {
+            let y = r.y + u16::try_from(i - self.tree.top).unwrap_or(0);
+            let on = i == self.tree.sel;
+            let name = row
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let icon = if row.dir {
+                if self
+                    .tree
+                    .rows
+                    .get(i + 1)
+                    .is_some_and(|n| n.depth > row.depth)
+                {
+                    "▾ "
+                } else {
+                    "▸ "
+                }
+            } else {
+                "  "
+            };
+            let mut s = match self.git.get(&row.path) {
+                Some(Git::New) => st(GR()),
+                Some(Git::Mod) => st(L2()),
+                None if row.dir => st(FG()),
+                None => st(MU()),
+            };
+            if open.contains(&&row.path) {
+                s = s.add_modifier(Modifier::BOLD);
+            }
+            if on {
+                s = if self.focus == Focus::Tree && self.prompt.is_none() {
+                    s.add_modifier(Modifier::REVERSED)
+                } else {
+                    s.add_modifier(Modifier::UNDERLINED)
+                };
+            }
+            let ind = " ".repeat(row.depth.min(12) * 2 + 1);
+            let w = usize::from(r.width.saturating_sub(1));
+            let (x, _) = b.set_stringn(r.x, y, &ind, w, Style::new());
+            let (x, _) =
+                b.set_stringn(x, y, icon, w.saturating_sub(usize::from(x - r.x)), st(FA()));
+            b.set_stringn(x, y, &name, w.saturating_sub(usize::from(x - r.x)), s);
+        }
+        for y in r.top()..r.bottom() {
+            b[(r.right() - 1, y)].set_char('│').set_fg(FA());
+        }
+    }
+
+    fn draw_text(&mut self, f: &mut Frame, r: Rect) -> Option<Position> {
+        let Some(bf) = self.tabs.get(self.act) else {
+            let b = f.buffer_mut();
+            let lines = [
+                "noname code",
+                "",
+                "ctrl+p   open a file by name",
+                "enter    open the file in the tree",
+                "f1       all keys",
+            ];
+            for (i, l) in lines.iter().enumerate() {
+                let y = r.y + 2 + u16::try_from(i).unwrap_or(0);
+                if y < r.bottom() {
+                    let s = if i == 0 {
+                        st(LI()).add_modifier(Modifier::BOLD)
+                    } else {
+                        st(FA())
+                    };
+                    b.set_stringn(r.x + 4, y, l, usize::from(r.width.saturating_sub(4)), s);
+                }
+            }
+            return None;
+        };
+        let h = usize::from(r.height);
+        let digits = bf.l.len().to_string().len();
+        let gut = u16::try_from(digits + 3).unwrap_or(8);
+        self.hits.gut = gut;
+        let tw = usize::from(r.width.saturating_sub(gut + 1));
+        let top = bf.top.min(bf.l.len().saturating_sub(1));
+        let cs = self.carries(bf, top + h);
+        let sel = bf.sel();
+        let chg = bf.chg;
+        let (cy, cx) = bf.cur;
+        let mut cpos = None;
+        let b = f.buffer_mut();
+        for (k, line) in bf.l.iter().enumerate().skip(top).take(h) {
+            let y = r.y + u16::try_from(k - top).unwrap_or(0);
+            let mark = chg.is_some_and(|(a, z)| k >= a && k < z);
+            let num = format!("{:>digits$} ", k + 1);
+            b.set_stringn(r.x, y, if mark { "▎" } else { " " }, 1, st(CY()));
+            b.set_stringn(
+                r.x + 1,
+                y,
+                &num,
+                usize::from(gut),
+                st(if k == cy { MU() } else { FA() }),
+            );
+            let (runs, _) = bf.lang.line(line, cs[k]);
+            let mut toks = runs
+                .into_iter()
+                .flat_map(|(n, t)| std::iter::repeat_n(t, n));
+            let mut c = 0usize;
+            let x0 = r.x + gut;
+            for (i, ch) in line.chars().enumerate() {
+                let t = toks.next().unwrap_or(Tok::Plain);
+                let w = buf::cw(ch, c);
+                let insel = sel.is_some_and(|(a, z)| (k, i) >= a && (k, i) < z);
+                if c + w > bf.left && c < bf.left + tw {
+                    let mut s = st(match t {
+                        Tok::Plain => FG(),
+                        Tok::Kw => LI(),
+                        Tok::Ty => CY(),
+                        Tok::Str => GR(),
+                        Tok::Num => L2(),
+                        Tok::Com => FA(),
+                        Tok::Call => PE(),
+                    });
+                    if t == Tok::Com {
+                        s = s.add_modifier(Modifier::ITALIC);
+                    }
+                    if insel {
+                        s = s.bg(crate::heat(2));
+                    }
+                    let sx = x0 + u16::try_from(c.saturating_sub(bf.left)).unwrap_or(0);
+                    if ch == '\t' {
+                        let n = w.min(bf.left + tw - c.max(bf.left));
+                        b.set_stringn(sx, y, " ".repeat(n), n, s);
+                    } else if sx < r.right() {
+                        b.set_stringn(sx, y, ch.to_string(), usize::from(r.right() - sx), s);
+                    }
+                }
+                c += w;
+            }
+            if sel.is_some_and(|(a, z)| k >= a.0 && k < z.0) && c >= bf.left && c < bf.left + tw {
+                let sx = x0 + u16::try_from(c - bf.left).unwrap_or(0);
+                b.set_stringn(sx, y, " ", 1, Style::new().bg(crate::heat(2)));
+            }
+            if k == cy {
+                let cc = col(line, cx);
+                if cc >= bf.left && cc < bf.left + tw {
+                    cpos = Some(Position::new(
+                        x0 + u16::try_from(cc - bf.left).unwrap_or(0),
+                        y,
+                    ));
+                }
+            }
+        }
+        cpos
+    }
+
+    fn draw_status(&mut self, f: &mut Frame, r: Rect, chat: &str) {
+        if self
+            .msg
+            .as_ref()
+            .is_some_and(|m| m.1.elapsed() > Duration::from_secs(5))
+        {
+            self.msg = None;
+        }
+        let b = f.buffer_mut();
+        let w = usize::from(r.width);
+        if let Some(p) = &self.prompt {
+            let (lab, q, hint) = match p {
+                Prompt::Open { q, .. } => ("open", q, "↑↓ pick  ·  enter open  ·  esc"),
+                Prompt::Find(q) => ("find", q, "enter next  ·  shift+enter back  ·  esc"),
+                Prompt::Goto(q) => ("line", q, "enter go  ·  esc"),
+            };
+            let (x, _) = b.set_stringn(
+                r.x + 1,
+                r.y,
+                format!("{lab} › "),
+                w,
+                st(LI()).add_modifier(Modifier::BOLD),
+            );
+            let (x, _) = b.set_stringn(x, r.y, q, w.saturating_sub(usize::from(x - r.x)), st(WH()));
+            b.set_stringn(x, r.y, "▏", 1, st(LI()));
+            let hx = r
+                .right()
+                .saturating_sub(u16::try_from(hint.chars().count() + 1).unwrap_or(0));
+            if hx > x + 2 {
+                b.set_stringn(hx, r.y, hint, w, st(FA()));
+            }
+            return;
+        }
+        let mut left = String::new();
+        let mut warn = false;
+        if let Some(bf) = self.tabs.get(self.act) {
+            left.push_str(&self.rel(&bf.path));
+            if bf.dirty {
+                left.push_str("  ●");
+            }
+            if bf.ro {
+                left.push_str("  read-only");
+            }
+            if bf.stale {
+                left.push_str("  changed on disk");
+                warn = true;
+            }
+        }
+        if let Some((m, _)) = &self.msg {
+            if !left.is_empty() {
+                left.push_str("  ·  ");
+            }
+            left.push_str(m);
+        }
+        let mut right = Vec::new();
+        if let Some(bf) = self.tabs.get(self.act) {
+            right.push(format!(
+                "ln {}, col {}",
+                bf.cur.0 + 1,
+                col(&bf.l[bf.cur.0], bf.cur.1) + 1
+            ));
+            right.push(bf.lang.name.to_string());
+        }
+        if !chat.is_empty() {
+            right.push(chat.to_string());
+        }
+        right.push(if self.solo {
+            "f1 keys  ·  ctrl+q quit".into()
+        } else {
+            "f1 keys  ·  ctrl+e chat".into()
+        });
+        let rt = right.join("  ·  ");
+        let rw = rt.chars().count();
+        b.set_stringn(
+            r.x + 1,
+            r.y,
+            &left,
+            w.saturating_sub(rw + 4),
+            st(if warn { RD() } else { MU() }),
+        );
+        let rx = r.right().saturating_sub(u16::try_from(rw + 1).unwrap_or(0));
+        b.set_stringn(rx, r.y, &rt, rw, st(FA()));
+    }
+
+    fn draw_help(&self, f: &mut Frame) {
+        let keys: &[(&str, &str)] = &[
+            ("ctrl+p", "open a file by name"),
+            ("ctrl+b", "show or hide the file tree"),
+            ("tab / esc", "editor / file tree"),
+            ("ctrl+s", "save"),
+            ("ctrl+w", "close the tab"),
+            ("alt+, alt+.", "previous / next tab (also ctrl+pgup/pgdn)"),
+            ("ctrl+f", "find (enter next, shift+enter back)"),
+            ("ctrl+g", "go to line"),
+            ("ctrl+z / ctrl+y", "undo / redo"),
+            (
+                "ctrl+c / x / v",
+                "copy / cut / paste (line when nothing selected)",
+            ),
+            ("ctrl+a", "select all"),
+            ("ctrl+d", "duplicate line"),
+            ("shift+arrows", "select"),
+            ("ctrl+arrows", "jump by word"),
+            ("shift+tab", "outdent the line"),
+            ("ctrl+r", "load the file again from disk"),
+            ("ctrl+l", "send the selection to the chat"),
+            ("ctrl+e", "back to the chat"),
+            ("ctrl+q", "quit (noname code) or back to the chat"),
+        ];
+        let a = f.area();
+        let w = 80.min(a.width);
+        let h = u16::try_from(keys.len() + 4)
+            .unwrap_or(u16::MAX)
+            .min(a.height);
+        let r = Rect::new(a.x + (a.width - w) / 2, a.y + (a.height - h) / 2, w, h);
+        let r = panel(f, r, "keys  ·  any key closes");
+        let b = f.buffer_mut();
+        for (i, (k, d)) in keys.iter().enumerate() {
+            let y = r.y + 1 + u16::try_from(i).unwrap_or(0);
+            if y >= r.bottom() {
+                break;
+            }
+            b.set_stringn(r.x + 2, y, k, 18, st(WH()));
+            b.set_stringn(
+                r.x + 21,
+                y,
+                d,
+                usize::from(r.width.saturating_sub(22)),
+                st(MU()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(c: &mut Code, code: K, m: M) -> Out {
+        c.key(Ke::new(code, m))
+    }
+
+    #[test]
+    fn opens_edits_saves_and_closes() {
+        let s = crate::scratch::Scratch::new("code-view");
+        std::fs::write(s.join("a.txt"), "hello\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        assert_eq!(c.tree.rows.len(), 1);
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs.len(), 1);
+        assert_eq!(c.focus, Focus::Edit);
+        press(&mut c, K::End, M::NONE);
+        press(&mut c, K::Char('!'), M::NONE);
+        assert!(c.dirty());
+        assert_eq!(press(&mut c, K::Char('q'), M::CONTROL), Out::Stay);
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(
+            std::fs::read_to_string(s.join("a.txt")).unwrap(),
+            "hello!\n"
+        );
+        assert_eq!(press(&mut c, K::Char('q'), M::CONTROL), Out::Quit);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert!(c.tabs.is_empty());
+    }
+
+    #[test]
+    fn reloads_files_changed_on_disk() {
+        let s = crate::scratch::Scratch::new("code-reload");
+        let p = s.join("b.rs");
+        std::fs::write(&p, "fn a() {}\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.open(&p);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&p, "fn a() {}\nfn b() {}\n").unwrap();
+        let t = std::time::SystemTime::now() + Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        c.pt = Instant::now() - POLL;
+        c.tick();
+        assert_eq!(c.tabs[0].l.len(), 2);
+        assert_eq!(c.tabs[0].chg, Some((1, 2)));
+    }
+
+    #[test]
+    fn sends_the_selection_to_the_chat() {
+        let s = crate::scratch::Scratch::new("code-send");
+        let p = s.join("m.py");
+        std::fs::write(&p, "a = 1\nb = 2\nc = 3\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.open(&p);
+        press(&mut c, K::Down, M::SHIFT);
+        press(&mut c, K::Down, M::SHIFT);
+        let Out::Send(t) = press(&mut c, K::Char('l'), M::CONTROL) else {
+            panic!("no send");
+        };
+        assert_eq!(t, "m.py lines 1-2:\n```python\na = 1\nb = 2\n```\n");
+    }
+
+    #[test]
+    fn quick_open_finds_files() {
+        let s = crate::scratch::Scratch::new("code-open");
+        std::fs::create_dir_all(s.join("src")).unwrap();
+        std::fs::write(s.join("src/engine.rs"), "x").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        press(&mut c, K::Char('p'), M::CONTROL);
+        for ch in "eng".chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs.len(), 1);
+        assert!(c.tabs[0].path.ends_with("src/engine.rs"));
+    }
+}

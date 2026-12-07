@@ -63,6 +63,7 @@ noname -r <id>      # resume a session
 noname --codex      # use Codex as the engine
 noname --opencode   # use opencode as the engine (one `opencode run` per message)
 noname --agy        # use the Antigravity CLI as the engine (one `agy -p` per message)
+noname code [path]  # only the code view, no chat
 ```
 
 With `--opencode` the `/` menu also lists opencode's own commands `/models` (`/models provider/model` switches), `/sessions`, `/agents`, `/mcps` and `/stats`, plus its custom commands and skills.
@@ -91,8 +92,13 @@ Other flags go straight to `claude`.
 | `ctrl+f` | find in chat | `/copy code` | copy last code block |
 | `alt+↑` / `alt+↓` | jump between prompts | `/voice` | dictate (see below) |
 | `ctrl+o` on a paste | unfold pasted text | `/rc` | remote control from claude.ai or the app |
+| `ctrl+e` | code view | `/code` | code view |
 
 Every Claude Code command and skill works as usual, except Claude Code's own `/voice`, which only works in its interactive screen; noname has its own.
+
+### Code view
+
+`ctrl+e` (or `/code`) puts a code editor over the chat: a file tree, tabs, syntax highlighting, find, go to line, undo and the usual shortcuts. The chat keeps running behind it, and `ctrl+e` brings it back. When the agent changes an open file, the view reloads it and marks the changed lines; if you have unsaved edits it asks first. Select some code and press `ctrl+l` to send it to the chat. `f1` lists every key. `noname code [path]` opens the editor on its own.
 
 ### Extras
 
