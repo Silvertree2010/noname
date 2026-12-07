@@ -9,6 +9,8 @@ Thanks for helping out. This page explains how changes get into noname and how r
 | [@Silvertree2010](https://github.com/Silvertree2010) | Owner. Reviews, merges, publishes stable releases. |
 | [@LudaLunizz](https://github.com/LudaLunizz) | Maintainer. Reviews, merges, publishes nightly releases. |
 
+Maintainers have full merge rights: they may merge pull requests, including their own, without waiting for a review.
+
 ## Workflow
 
 Every change goes through a pull request. Nobody pushes to `main` directly, maintainers included.
@@ -17,7 +19,7 @@ Every change goes through a pull request. Nobody pushes to `main` directly, main
 2. Make your change in small, focused commits. Write commit messages in English, with a short imperative subject (`Fix scrolling in the diff view`).
 3. Run the checks below locally.
 4. Open a pull request against `main` and fill in the template.
-5. Wait for CI and for a review. A pull request is merged once:
+5. Wait for CI and for a review. A contributor's pull request is merged once:
    - CI is green (`build (ubuntu-latest)` and `build (windows-latest)`),
    - at least one maintainer has approved it,
    - every review conversation is resolved.
