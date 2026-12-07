@@ -6,6 +6,7 @@
 mod agy;
 pub mod bg;
 mod cm;
+pub mod code;
 mod codex;
 pub mod free;
 pub mod img;
@@ -590,6 +591,12 @@ pub struct App {
     pub stodo: bool,
     /// Index in `bs` of the permission question waiting for an answer, if any.
     pub ask: Option<usize>,
+    /// The code view (ctrl+e, `/code`), created the first time it is opened.
+    pub code: Option<code::Code>,
+    /// Whether the code view covers the chat right now.
+    pub cv: bool,
+    /// Whether noname runs only the code view (`noname code`), with no chat.
+    pub solo: bool,
     ti: Option<usize>,
     sb: Option<usize>,
     /// Number of prompts the mock engine has answered; it picks the next scripted reply.
@@ -1000,6 +1007,9 @@ impl App {
             ],
             stodo: false,
             ask: None,
+            code: None,
+            cv: false,
+            solo: false,
             ti: None,
             sb: None,
             n: 0,
@@ -1688,6 +1698,92 @@ impl App {
         self.upr = Some(upd::check(force));
     }
 
+    /// An app that only runs the code view (`noname code [path]`): rooted at `p` when it is a folder, or at the file's folder with the file open.
+    #[must_use]
+    pub fn solo(p: Option<&str>) -> Self {
+        let mut a = App::new();
+        a.solo = true;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let p = p.map_or_else(|| cwd.clone(), |x| cwd.join(x));
+        let missing = !p.exists();
+        let (root, file) = if p.is_file() {
+            (
+                p.parent()
+                    .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf),
+                Some(p.clone()),
+            )
+        } else if p.is_dir() {
+            (p.clone(), None)
+        } else {
+            (cwd, None)
+        };
+        let mut c = code::Code::new(&root, /* solo = */ true);
+        c.restore();
+        if let Some(f) = file {
+            c.open(&f);
+        }
+        if missing {
+            c.say(format!("{} does not exist", p.display()));
+        }
+        a.code = Some(c);
+        a.cv = true;
+        a
+    }
+
+    /// Shows the code view over the chat, creating it rooted at the working folder the first time.
+    pub fn code_open(&mut self) {
+        if self.code.is_none() {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let mut c = code::Code::new(&root, self.solo);
+            c.restore();
+            self.code = Some(c);
+        }
+        self.cv = true;
+    }
+
+    /// Short state of the chat for the code view's status line.
+    fn chat_state(&self) -> String {
+        if self.solo {
+            String::new()
+        } else if self.ask.is_some() {
+            "chat waits for you".into()
+        } else if self.busy {
+            "chat working".into()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Handles a key for the code view: ctrl+e opens or closes it, and while it is open it gets every key. Returns `true` when the key was used.
+    pub fn code_key(&mut self, k: KeyEvent) -> bool {
+        let ce = k.code == KeyCode::Char('e') && k.modifiers.contains(Km::CONTROL);
+        if !self.cv {
+            if ce {
+                self.code_open();
+                return true;
+            }
+            return false;
+        }
+        if ce && !self.solo {
+            self.cv = false;
+            return true;
+        }
+        let Some(c) = self.code.as_mut() else {
+            self.cv = false;
+            return false;
+        };
+        match c.key(k) {
+            code::Out::Stay => {}
+            code::Out::Close => self.cv = false,
+            code::Out::Quit => self.quit = true,
+            code::Out::Send(t) => {
+                self.cv = false;
+                self.paste(t);
+            }
+        }
+        true
+    }
+
     /// Rows of the `/noname` settings menu as (label, current value), in the order of [`SETTINGS`].
     pub fn nrows(&self) -> Vec<(&'static str, String)> {
         SETTINGS
@@ -1927,6 +2023,10 @@ impl App {
         let (c0, a0) = r.split_once(' ').unwrap_or((r, ""));
         if c0 == "noname" {
             self.ns = Some(0);
+            return;
+        }
+        if c0 == "code" {
+            self.code_open();
             return;
         }
         if c0 == "project" {
@@ -4530,7 +4630,10 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             )
         })
         .collect();
-    let mut a = if std::env::var("NONAME_MOCK").is_ok() {
+    let solo = args.first().is_some_and(|x| x == "code");
+    let mut a = if solo {
+        App::solo(args.get(1).map(String::as_str))
+    } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
     } else if oc {
         App::opencode(args)?
@@ -4565,7 +4668,16 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             term.clear()?;
             pv = None;
         }
-        {
+        if a.cv {
+            let chat = a.chat_state();
+            let sz = term.size()?;
+            if let Some(c) = a.code.as_mut() {
+                c.tick();
+                c.fit(sz.width, sz.height);
+                let mut f = term.get_frame();
+                a.cp.set(c.draw(&mut f, &chat));
+            }
+        } else {
             let mut f = term.get_frame();
             v.draw(&mut f, &a);
             let tx = a.txt.borrow();
@@ -4680,8 +4792,18 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                         a.msel = None;
                         a.csel = None;
                     }
-                    if !v.key(&k, &mut a) {
+                    if !a.code_key(k) && !v.key(&k, &mut a) {
                         a.key(k)
+                    }
+                }
+                Event::Paste(s) if a.cv => {
+                    if let Some(c) = a.code.as_mut() {
+                        c.paste(&s);
+                    }
+                }
+                Event::Mouse(m) if a.cv => {
+                    if let Some(c) = a.code.as_mut() {
+                        c.mouse(m);
                     }
                 }
                 Event::Paste(s)
@@ -5778,6 +5900,58 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
         }
         "todo" => a.stodo = true,
         "settings" => a.ns = Some(3),
+        "code" | "code-sel" | "code-find" | "code-open" | "code-help" | "code-lsp" | "code-vim" => {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            a.code = Some(code::Code::new(&root, /* solo = */ false));
+            a.cv = true;
+            let k = |a: &mut App, c: KeyCode, m: Km| {
+                a.code_key(KeyEvent::new(c, m));
+            };
+            if let Some(c) = a.code.as_mut() {
+                c.fit(104, 32);
+            }
+            if s != "code-open" {
+                if let Some(c) = a.code.as_mut() {
+                    c.open(std::path::Path::new("src/code/hl.rs"));
+                }
+                for _ in 0..215 {
+                    k(a, KeyCode::Down, Km::NONE);
+                }
+            }
+            match s {
+                "code-sel" => {
+                    for _ in 0..4 {
+                        k(a, KeyCode::Down, Km::SHIFT);
+                    }
+                }
+                "code-find" => {
+                    k(a, KeyCode::Char('f'), Km::CONTROL);
+                    for ch in "carry".chars() {
+                        k(a, KeyCode::Char(ch), Km::NONE);
+                    }
+                    k(a, KeyCode::Enter, Km::NONE);
+                }
+                "code-open" => {
+                    k(a, KeyCode::Char('p'), Km::CONTROL);
+                    for ch in "buf".chars() {
+                        k(a, KeyCode::Char(ch), Km::NONE);
+                    }
+                }
+                "code-help" => k(a, KeyCode::F(1), Km::NONE),
+                "code-vim" => {
+                    k(a, KeyCode::F(2), Km::NONE);
+                    k(a, KeyCode::Char('V'), Km::NONE);
+                    k(a, KeyCode::Char('j'), Km::NONE);
+                    k(a, KeyCode::Char('j'), Km::NONE);
+                }
+                "code-lsp" => {
+                    if let Some(c) = a.code.as_mut() {
+                        c.demo();
+                    }
+                }
+                _ => {}
+            }
+        }
         "find" => {
             a.bs.push(B::T("docs are at https://docs.rs/ratatui/latest/ratatui/ and (see https://example.com/a?b=1).".into()));
             a.fs = Some(("frame".into(), 1));
@@ -5868,6 +6042,9 @@ fn css(c: &ratatui::buffer::Cell) -> String {
     }
     if m.contains(Modifier::UNDERLINED) {
         s += "text-decoration:underline;";
+        if let Some(h) = hex(c.underline_color) {
+            s += &format!("text-decoration-color:{h};");
+        }
     }
     if m.contains(Modifier::CROSSED_OUT) {
         s += "text-decoration:line-through;";
@@ -5954,8 +6131,17 @@ fn dump<T: V + Clone>(v0: &mut T, args: &[String]) -> io::Result<()> {
             let mut term =
                 Terminal::new(TestBackend::new(w, h)).expect("the test backend cannot fail");
             a.cp.set(None);
-            term.draw(|f| v.draw(f, &a))
-                .expect("the test backend cannot fail");
+            if a.cv {
+                let chat = a.chat_state();
+                if let Some(c) = a.code.as_mut() {
+                    c.fit(w, h);
+                    term.draw(|f| a.cp.set(c.draw(f, &chat)))
+                        .expect("the test backend cannot fail");
+                }
+            } else {
+                term.draw(|f| v.draw(f, &a))
+                    .expect("the test backend cannot fail");
+            }
             let b = term.backend().buffer().clone();
             let mut txt = String::new();
             for y in 0..h {
