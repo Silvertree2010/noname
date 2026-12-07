@@ -611,9 +611,20 @@ mod tests {
 
     #[test]
     fn uris_round_trip() {
-        let p = Path::new("/home/me/my project/a#b.rs");
+        let (raw, want) = if cfg!(windows) {
+            (
+                "C:\\me\\my project\\a#b.rs",
+                "file:///C:/me/my%20project/a%23b.rs",
+            )
+        } else {
+            (
+                "/home/me/my project/a#b.rs",
+                "file:///home/me/my%20project/a%23b.rs",
+            )
+        };
+        let p = Path::new(raw);
         let u = uri(p);
-        assert_eq!(u, "file:///home/me/my%20project/a%23b.rs");
+        assert_eq!(u, want);
         assert_eq!(path(&u).unwrap(), p);
     }
 
@@ -646,6 +657,7 @@ mod tests {
 
     #[test]
     fn parses_diagnostics_and_answers_server_requests() {
+        let x = PathBuf::from(if cfg!(windows) { "C:\\x.rs" } else { "/x.rs" });
         let (tx, rx) = channel();
         let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
             .stdin(Stdio::piped())
@@ -665,13 +677,12 @@ mod tests {
             lines: HashMap::new(),
             err: Default::default(),
         };
-        l.lines
-            .insert(PathBuf::from("/x.rs"), vec!["a😀bad".into()]);
+        l.lines.insert(x.clone(), vec!["a😀bad".into()]);
         tx.send(
             json!({"method": "workspace/configuration", "id": 5, "params": {"items": [{"section": "rust-analyzer"}, {}]}}),
         )
         .unwrap();
-        tx.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": "file:///x.rs", "diagnostics": [
+        tx.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri(&x), "diagnostics": [
             {"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}}, "severity": 1, "message": "bad thing\nmore"}
         ]}}))
         .unwrap();
@@ -680,7 +691,7 @@ mod tests {
         let Event::Diags(p, d) = &ev[0] else {
             panic!("no diagnostics");
         };
-        assert_eq!(p, Path::new("/x.rs"));
+        assert_eq!(p, &x);
         assert_eq!(
             d[0],
             Diag {
