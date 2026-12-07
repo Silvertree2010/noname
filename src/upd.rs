@@ -134,10 +134,14 @@ pub fn set_track(t: Track) -> std::io::Result<()> {
     save_cfg("autoupdate", t.name())
 }
 
-/// Whether a version or tag names a stable release: `0.4.0` and `v0.4` are stable, `0.3.21` and `0.4.0-rc1` are nightlies.
+/// Whether a version or tag names a stable release: exactly `MAJOR.MINOR.0` with an optional `v`, so `0.4.0` is stable and `0.3.21`, `0.4`, `0.4.00` and `0.4.0-rc1` are not.
 pub fn stable(v: &str) -> bool {
-    let v = v.trim_start_matches('v');
-    !v.contains('-') && v.split('.').nth(2).is_none_or(|p| p == "0")
+    let p: Vec<&str> = v.strip_prefix('v').unwrap_or(v).split('.').collect();
+    p.len() == 3
+        && p[..2]
+            .iter()
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+        && p[2] == "0"
 }
 
 /// Saves `text` in the config file `name`, creating the config folder first.
@@ -491,12 +495,12 @@ fn release(t: Track) -> Up {
     r
 }
 
-/// The newest published release on track `t` as (tag, release); drafts are skipped and the stable track skips nightlies.
+/// The newest published release on track `t` as (tag, release); drafts are skipped, and the stable track only takes releases that have a stable tag and are not marked as pre-release.
 fn pick(all: &[serde_json::Value], t: Track) -> Option<(String, &serde_json::Value)> {
     all.iter()
         .filter(|r| r["draft"] != true)
         .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r)))
-        .filter(|(g, _)| t != Track::Stable || stable(g))
+        .filter(|(g, r)| t != Track::Stable || (stable(g) && r["prerelease"] != true))
         .reduce(|a, b| if newer(&b.0, &a.0) { b } else { a })
 }
 
@@ -599,7 +603,9 @@ mod tests {
     fn stable_releases_end_in_zero() {
         assert!(stable("0.4.0"));
         assert!(stable("v1.0.0"));
-        assert!(stable("v0.5"));
+        assert!(!stable("v0.5"));
+        assert!(!stable("v0.5.00"));
+        assert!(!stable("v.5.0"));
         assert!(!stable("0.3.21"));
         assert!(!stable("v0.3.10"));
         assert!(!stable("0.4.0-rc1"));
@@ -609,12 +615,13 @@ mod tests {
     fn picks_the_newest_release_on_the_track() {
         let all: Vec<serde_json::Value> = serde_json::from_str(
             r#"[{"tag_name":"v0.4.2","draft":false},{"tag_name":"v0.5.0","draft":true},
-                {"tag_name":"v0.4.0","draft":false},{"tag_name":"v0.3.9","draft":false}]"#,
+                {"tag_name":"v0.4.0","draft":false},{"tag_name":"v0.3.9","draft":false},
+                {"tag_name":"v0.6.0","draft":false,"prerelease":true}]"#,
         )
         .unwrap();
         assert_eq!(pick(&all, Track::Stable).unwrap().0, "v0.4.0");
-        assert_eq!(pick(&all, Track::Nightly).unwrap().0, "v0.4.2");
-        assert!(pick(&all[3..], Track::Stable).is_none());
+        assert_eq!(pick(&all, Track::Nightly).unwrap().0, "v0.6.0");
+        assert!(pick(&all[3..4], Track::Stable).is_none());
     }
 
     #[test]
