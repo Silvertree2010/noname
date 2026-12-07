@@ -93,7 +93,35 @@ static KIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 static TOK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn tsvc() -> String {
-    std::env::var("NONAME_WORK_TOKEN").unwrap_or_else(|_| "ApolloClaw-konto-firma".into())
+    std::env::var("NONAME_WORK_TOKEN").unwrap_or_else(|_| "noname-work".into())
+}
+
+/// Plugin command that `/switch` stands in for (`NONAME_SWITCH_CMD`): hidden from the menu, and
+/// `/switch` is only offered while that plugin is loaded. Unset: offered whenever a work token exists.
+fn swcmd() -> Option<String> {
+    std::env::var("NONAME_SWITCH_CMD")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+trait StripEnv {
+    fn envs_remove_list(&mut self) -> &mut Self;
+}
+
+impl StripEnv for Command {
+    /// Drops the variables named in `NONAME_STRIP_ENV` (comma separated) from the engine's environment.
+    fn envs_remove_list(&mut self) -> &mut Self {
+        for k in std::env::var("NONAME_STRIP_ENV")
+            .unwrap_or_default()
+            .split(',')
+        {
+            let k = k.trim();
+            if !k.is_empty() {
+                self.env_remove(k);
+            }
+        }
+        self
+    }
 }
 
 pub(crate) fn work_token() -> Option<String> {
@@ -322,7 +350,7 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
             },
         )
         .env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1")
-        .env_remove("APOLLOCLAW_SWITCH_DATEI")
+        .envs_remove_list()
         .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1108,7 +1136,8 @@ impl App {
             }
         }
         if self.swok() {
-            v.retain(|x| x.0 != "apolloclaw:switch");
+            let pc = swcmd();
+            v.retain(|x| Some(&x.0) != pc.as_ref());
             v.push((
                 "switch".into(),
                 "switch between personal and work account".into(),
@@ -1119,10 +1148,11 @@ impl App {
 
     fn swok(&self) -> bool {
         self.wk.is_some()
-            && self
-                .lv
-                .as_ref()
-                .is_some_and(|l| l.cmds.iter().any(|c| c.0 == "apolloclaw:switch"))
+            && swcmd().is_none_or(|p| {
+                self.lv
+                    .as_ref()
+                    .is_some_and(|l| l.cmds.iter().any(|c| c.0 == p))
+            })
     }
 
     /// Whether messages go to a Claude Code session with Code Mode on.
@@ -1340,7 +1370,8 @@ impl App {
                 );
             }
             "quit" | "exit" => self.quit = true,
-            "switch" | "apolloclaw:switch" if self.swok() => self.lswitch(),
+            "switch" if self.swok() => self.lswitch(),
+            x if self.swok() && swcmd().as_deref() == Some(x) => self.lswitch(),
             "resume" | "continue" if arg.is_empty() => {
                 let v = self.sessions();
                 if v.is_empty() {
