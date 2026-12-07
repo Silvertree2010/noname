@@ -1688,81 +1688,147 @@ impl App {
         self.upr = Some(upd::check(force));
     }
 
-    /// Rows of the `/noname` settings menu as (label, current value).
+    /// Rows of the `/noname` settings menu as (label, current value), in the order of [`SETTINGS`].
     pub fn nrows(&self) -> Vec<(&'static str, String)> {
-        vec![
-            (
-                "updates",
-                match upd::managed() {
-                    Some(m) => format!("via {m}"),
-                    None => upd::track().name().into(),
-                },
-            ),
-            ("theme", pal::all()[pal::cur()].name.into()),
-            ("default permission", MODES[defmode().unwrap_or(0)].into()),
-            ("default effort", defeff().unwrap_or("claude").into()),
-            ("background", self.bgw.unwrap_or("off").into()),
-            ("context bar", if bars()[0] { "on" } else { "off" }.into()),
-            ("5h bar", if bars()[1] { "on" } else { "off" }.into()),
-            ("week bar", if bars()[2] { "on" } else { "off" }.into()),
-            ("input", LAYOUT[0].1[lay(0)].into()),
-            ("usage", LAYOUT[1].1[lay(1)].into()),
-            ("model", LAYOUT[2].1[lay(2)].into()),
-            ("title", LAYOUT[3].1[lay(3)].into()),
-            ("title visibility", LAYOUT[4].1[lay(4)].into()),
-            ("location", LAYOUT[5].1[lay(5)].into()),
-            (
-                "right-click paste",
-                if rclick() { "on" } else { "off" }.into(),
-            ),
-            (
-                "opacity",
+        SETTINGS
+            .iter()
+            .map(|&r| (r.label(), self.nval(r)))
+            .collect()
+    }
+
+    /// Current value of settings row `r`, as shown in the `/noname` menu.
+    fn nval(&self, r: Setting) -> String {
+        let on = |b: bool| if b { "on" } else { "off" }.to_string();
+        match r {
+            Setting::Updates => match upd::managed() {
+                Some(m) => format!("via {m}"),
+                None => upd::track().name().into(),
+            },
+            Setting::Theme => pal::all()[pal::cur()].name.into(),
+            Setting::DefaultPermission => MODES[defmode().unwrap_or(0)].into(),
+            Setting::DefaultEffort => defeff().unwrap_or("claude").into(),
+            Setting::Background => self.bgw.unwrap_or("off").into(),
+            Setting::Bar(j) => on(bars()[j]),
+            Setting::Layout(j) => LAYOUT[j].1[lay(j)].into(),
+            Setting::RightClickPaste => on(rclick()),
+            Setting::Opacity => {
                 if sys::opacity_ok() || std::env::var("NONAME_MOCK").is_ok() {
                     format!("{}%", opac())
                 } else {
                     "set it in your terminal".into()
-                },
-            ),
-            (
-                "free token count",
-                if free::enabled() {
-                    "on, middle of the footer"
-                } else {
-                    "off"
                 }
-                .into(),
-            ),
-            (
-                "claude token count",
-                if free::claude_enabled() {
-                    "on, after the free total"
-                } else {
-                    "off"
-                }
-                .into(),
-            ),
-            (
-                "session files on /clear",
-                match sweep::mode() {
-                    sweep::Mode::Off => "off, kept by claude".into(),
-                    sweep::Mode::Move => "move to the folder below".into(),
-                    sweep::Mode::Delete => "delete".into(),
-                },
-            ),
-            ("move folder", sweep::folder()),
-            (
-                "code mode at start",
-                if live::defcode() { "on" } else { "off" }.into(),
-            ),
-            (
-                "check for updates",
+            }
+            Setting::FreeTokens => if free::enabled() {
+                "on, middle of the footer"
+            } else {
+                "off"
+            }
+            .into(),
+            Setting::ClaudeTokens => if free::claude_enabled() {
+                "on, after the free total"
+            } else {
+                "off"
+            }
+            .into(),
+            Setting::SessionFiles => match sweep::mode() {
+                sweep::Mode::Off => "off, kept by claude".into(),
+                sweep::Mode::Move => "move to the folder below".into(),
+                sweep::Mode::Delete => "delete".into(),
+            },
+            Setting::MoveFolder => sweep::folder(),
+            Setting::CodeMode => on(live::defcode()),
+            Setting::CheckUpdates => {
                 if self.ups.is_empty() {
                     format!("{}  {}", upd::short(), upd::DATE)
                 } else {
                     format!("{}  ·  {}", upd::short(), self.ups)
-                },
-            ),
-        ]
+                }
+            }
+        }
+    }
+
+    /// Steps settings row `r` back one value (left arrow). Only rows with an ordered list of values react.
+    fn nback(&mut self, r: Setting) {
+        match r {
+            Setting::DefaultEffort => self.cycleff(/* up = */ false),
+            Setting::Layout(j) => {
+                let n = LAYOUT[j].1.len();
+                setlay(j, (lay(j) + n - 1) % n);
+            }
+            Setting::Opacity => self.setopac(/* less = */ false),
+            _ => {}
+        }
+    }
+
+    /// Runs settings row `r` (enter, right arrow or space): toggles or steps it forward, or opens its own picker.
+    fn nrun(&mut self, r: Setting) {
+        let on = |b: bool| if b { "on" } else { "off" };
+        match r {
+            Setting::Updates if upd::managed().is_some() => {}
+            Setting::Updates => {
+                let t = upd::track().next();
+                match upd::set_track(t) {
+                    Ok(()) => self.toast(format!("updates  {}", t.name())),
+                    Err(e) => self.toast(format!("updates not saved: {e}")),
+                }
+            }
+            Setting::Theme => {
+                self.ns = None;
+                self.cmd("theme");
+            }
+            Setting::DefaultPermission => {
+                self.ns = None;
+                self.cmd("default-permission");
+            }
+            Setting::DefaultEffort => self.cycleff(/* up = */ true),
+            Setting::Background => {
+                self.ns = None;
+                self.cmd("background");
+            }
+            Setting::Bar(j) => {
+                let v = !bars()[j];
+                setbar(j, v);
+                self.toast(format!("{}  {}", BARS[j], on(v)));
+            }
+            Setting::Layout(j) => {
+                let n = LAYOUT[j].1.len();
+                setlay(j, (lay(j) + 1) % n);
+            }
+            Setting::RightClickPaste => {
+                let v = !rclick();
+                setrclick(v);
+                self.toast(format!("right-click paste  {}", on(v)));
+            }
+            Setting::Opacity => self.setopac(/* less = */ true),
+            Setting::FreeTokens => {
+                let v = !free::enabled();
+                free::set_enabled(v);
+                self.frat = None;
+                self.toast(format!("free token count  {}", on(v)));
+            }
+            Setting::ClaudeTokens => {
+                let v = !free::claude_enabled();
+                free::set_claude_enabled(v);
+                self.clat = None;
+                self.toast(format!("claude token count  {}", on(v)));
+            }
+            Setting::SessionFiles => {
+                let m = sweep::mode().next();
+                sweep::set_mode(m);
+                self.toast(format!("session files on /clear  {}", m.name()));
+            }
+            Setting::MoveFolder => {
+                self.ns = None;
+                self.setinp(format!("/clear-folder {}", sweep::folder()));
+            }
+            Setting::CodeMode => {
+                let v = !live::defcode();
+                live::setdefcode(v);
+                live::setcodemode(v);
+                self.toast(format!("code mode at start  {}", on(v)));
+            }
+            Setting::CheckUpdates => self.upcheck(/* force = */ true),
+        }
     }
 
     /// Steps the default effort setting to the next (`up`) or previous level; the first step means Claude's own default.
@@ -3112,98 +3178,13 @@ impl App {
             return;
         }
         if let Some(sel) = self.ns {
-            let n = self.nrows().len();
+            let n = SETTINGS.len();
             match k.code {
                 KeyCode::Esc => self.ns = None,
                 KeyCode::Up => self.ns = Some(sel.saturating_sub(1)),
                 KeyCode::Down => self.ns = Some((sel + 1).min(n - 1)),
-                KeyCode::Left if sel == 3 => self.cycleff(/* up = */ false),
-                KeyCode::Left if (8..=13).contains(&sel) => {
-                    let j = sel - 8;
-                    let n = LAYOUT[j].1.len();
-                    setlay(j, (lay(j) + n - 1) % n);
-                }
-                KeyCode::Left if sel == 15 => self.setopac(/* less = */ false),
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => match sel {
-                    0 if upd::managed().is_some() => {}
-                    0 => {
-                        let t = upd::track().next();
-                        match upd::set_track(t) {
-                            Ok(()) => self.toast(format!("updates  {}", t.name())),
-                            Err(e) => self.toast(format!("updates not saved: {e}")),
-                        }
-                    }
-                    1 => {
-                        self.ns = None;
-                        self.cmd("theme");
-                    }
-                    2 => {
-                        self.ns = None;
-                        self.cmd("default-permission");
-                    }
-                    3 => self.cycleff(/* up = */ true),
-                    4 => {
-                        self.ns = None;
-                        self.cmd("background");
-                    }
-                    5..=7 => {
-                        let j = sel - 5;
-                        let on = !bars()[j];
-                        setbar(j, on);
-                        self.toast(format!("{}  {}", BARS[j], if on { "on" } else { "off" }));
-                    }
-                    8..=13 => {
-                        let j = sel - 8;
-                        let n = LAYOUT[j].1.len();
-                        setlay(j, (lay(j) + 1) % n);
-                    }
-                    14 => {
-                        let on = !rclick();
-                        setrclick(on);
-                        self.toast(format!(
-                            "right-click paste  {}",
-                            if on { "on" } else { "off" }
-                        ));
-                    }
-                    15 => self.setopac(/* less = */ true),
-                    16 => {
-                        let on = !free::enabled();
-                        free::set_enabled(on);
-                        self.frat = None;
-                        self.toast(format!(
-                            "free token count  {}",
-                            if on { "on" } else { "off" }
-                        ));
-                    }
-                    18 => {
-                        let m = sweep::mode().next();
-                        sweep::set_mode(m);
-                        self.toast(format!("session files on /clear  {}", m.name()));
-                    }
-                    19 => {
-                        self.ns = None;
-                        self.setinp(format!("/clear-folder {}", sweep::folder()));
-                    }
-                    17 => {
-                        let on = !free::claude_enabled();
-                        free::set_claude_enabled(on);
-                        self.clat = None;
-                        self.toast(format!(
-                            "claude token count  {}",
-                            if on { "on" } else { "off" }
-                        ));
-                    }
-                    20 => {
-                        let on = !live::defcode();
-                        live::setdefcode(on);
-                        live::setcodemode(on);
-                        self.toast(format!(
-                            "code mode at start  {}",
-                            if on { "on" } else { "off" }
-                        ));
-                    }
-                    _ => self.upcheck(/* force = */ true),
-                },
+                KeyCode::Left => self.nback(SETTINGS[sel]),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(SETTINGS[sel]),
                 _ => {}
             }
             return;
@@ -5080,6 +5061,90 @@ fn cur_label(q: &Option<Qa>, j: usize) -> String {
         .unwrap_or_default()
 }
 
+/// One row of the `/noname` settings menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Setting {
+    /// Update track: stable, nightly or off.
+    Updates,
+    /// Color theme, opens the theme picker.
+    Theme,
+    /// Permission mode at start, opens its picker.
+    DefaultPermission,
+    /// Effort level at start.
+    DefaultEffort,
+    /// Animated background, opens its picker.
+    Background,
+    /// Footer bar `BARS[n]` on or off.
+    Bar(usize),
+    /// Layout choice `LAYOUT[n]`.
+    Layout(usize),
+    /// Paste with the right mouse button.
+    RightClickPaste,
+    /// Window opacity.
+    Opacity,
+    /// Free token total in the footer.
+    FreeTokens,
+    /// Claude token total in the footer.
+    ClaudeTokens,
+    /// What happens to Claude Code's session files on `/clear`.
+    SessionFiles,
+    /// Folder that moved session files go to.
+    MoveFolder,
+    /// Code mode on at start.
+    CodeMode,
+    /// Runs an update check by hand.
+    CheckUpdates,
+}
+
+impl Setting {
+    /// Label shown in the settings menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            Setting::Updates => "updates",
+            Setting::Theme => "theme",
+            Setting::DefaultPermission => "default permission",
+            Setting::DefaultEffort => "default effort",
+            Setting::Background => "background",
+            Setting::Bar(j) => BARS[j],
+            Setting::Layout(j) => LAYOUT[j].0,
+            Setting::RightClickPaste => "right-click paste",
+            Setting::Opacity => "opacity",
+            Setting::FreeTokens => "free token count",
+            Setting::ClaudeTokens => "claude token count",
+            Setting::SessionFiles => "session files on /clear",
+            Setting::MoveFolder => "move folder",
+            Setting::CodeMode => "code mode at start",
+            Setting::CheckUpdates => "check for updates",
+        }
+    }
+}
+
+/// The rows of the `/noname` settings menu, top to bottom. The menu selection is an index into this list.
+pub const SETTINGS: [Setting; 22] = [
+    Setting::Updates,
+    Setting::Theme,
+    Setting::DefaultPermission,
+    Setting::DefaultEffort,
+    Setting::Background,
+    Setting::Bar(0),
+    Setting::Bar(1),
+    Setting::Bar(2),
+    Setting::Layout(0),
+    Setting::Layout(1),
+    Setting::Layout(2),
+    Setting::Layout(3),
+    Setting::Layout(4),
+    Setting::Layout(5),
+    Setting::RightClickPaste,
+    Setting::Opacity,
+    Setting::FreeTokens,
+    Setting::ClaudeTokens,
+    Setting::SessionFiles,
+    Setting::MoveFolder,
+    Setting::CodeMode,
+    Setting::CheckUpdates,
+];
+
 /// Names of the three optional footer bars, in the order of `bars`.
 pub const BARS: [&str; 3] = ["context bar", "5h bar", "week bar"];
 const BKEY: [&str; 3] = ["context", "5h", "week"];
@@ -5531,6 +5596,68 @@ mod ctrlc_tests {
     }
 }
 
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn menu_rows_keep_their_order_and_labels() {
+        let l: Vec<&str> = SETTINGS.iter().map(|r| r.label()).collect();
+        assert_eq!(
+            l,
+            [
+                "updates",
+                "theme",
+                "default permission",
+                "default effort",
+                "background",
+                "context bar",
+                "5h bar",
+                "week bar",
+                "input",
+                "usage",
+                "model",
+                "title",
+                "title visibility",
+                "location",
+                "right-click paste",
+                "opacity",
+                "free token count",
+                "claude token count",
+                "session files on /clear",
+                "move folder",
+                "code mode at start",
+                "check for updates",
+            ]
+        );
+        assert_eq!(App::new().nrows().len(), SETTINGS.len());
+    }
+
+    #[test]
+    fn enter_runs_the_selected_row() {
+        let mut a = App::new();
+        let i = SETTINGS
+            .iter()
+            .position(|&r| r == Setting::MoveFolder)
+            .unwrap();
+        a.ns = Some(i);
+        a.key(Ke::new(K::Enter, M::NONE));
+        assert_eq!(a.ns, None);
+        assert!(a.inp.starts_with("/clear-folder "));
+    }
+
+    #[test]
+    fn selection_stays_inside_the_menu() {
+        let mut a = App::new();
+        a.ns = Some(SETTINGS.len() - 1);
+        a.key(Ke::new(K::Down, M::NONE));
+        assert_eq!(a.ns, Some(SETTINGS.len() - 1));
+        a.ns = Some(0);
+        a.key(Ke::new(K::Up, M::NONE));
+        assert_eq!(a.ns, Some(0));
+    }
+}
+
 /// True while noname has the terminal (raw mode, alternate screen, pushed title and keys).
 static TERM_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -5650,6 +5777,7 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
             a.cur = a.inp.chars().count();
         }
         "todo" => a.stodo = true,
+        "settings" => a.ns = Some(3),
         "find" => {
             a.bs.push(B::T("docs are at https://docs.rs/ratatui/latest/ratatui/ and (see https://example.com/a?b=1).".into()));
             a.fs = Some(("frame".into(), 1));
