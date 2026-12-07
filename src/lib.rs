@@ -677,6 +677,8 @@ pub struct App {
     ph: Option<phone::Ph>,
     /// Move or delete of the session files `/clear` left behind, running in the background.
     pub swr: Option<std::sync::mpsc::Receiver<String>>,
+    /// Clipboard read for a paste, running in the background (PowerShell or osascript can take a second).
+    pub clq: Option<std::sync::mpsc::Receiver<img::Clip>>,
     /// Last Claude token total.
     pub clv: Option<u64>,
     clat: Option<Instant>,
@@ -1045,6 +1047,7 @@ impl App {
             clr: None,
             ph: None,
             swr: None,
+            clq: None,
             clv: None,
             clat: None,
             le: 0,
@@ -1203,6 +1206,16 @@ impl App {
         {
             self.swr = None;
             self.toast(m);
+        }
+        if let Some(r) = &self.clq {
+            match r.try_recv() {
+                Ok(c) => {
+                    self.clq = None;
+                    self.clipped(c);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.clq = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.phpoll();
         #[cfg(feature = "voice")]
@@ -2262,8 +2275,8 @@ impl App {
             let (path, line) = sys::split_line(&p);
             let abs = sys::resolve(path);
             let name = path
-                .trim_end_matches('/')
-                .rsplit('/')
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
                 .next()
                 .filter(|x| !x.is_empty())
                 .unwrap_or(path)
@@ -2518,12 +2531,30 @@ impl App {
     }
 
     fn clipv(&mut self) {
-        self.clipped(img::clip())
+        self.clipbg(img::clip)
     }
 
     /// Right-click paste: the clipboard including text on every system.
     fn clipv_any(&mut self) {
-        self.clipped(img::clip_any())
+        self.clipbg(img::clip_any)
+    }
+
+    fn clipbg(&mut self, f: fn() -> img::Clip) {
+        if self.clq.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ok = std::thread::Builder::new()
+            .name("clip".into())
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .is_ok();
+        if ok {
+            self.clq = Some(rx);
+        } else {
+            self.clipped(f());
+        }
     }
 
     fn clipped(&mut self, c: img::Clip) {
@@ -3336,7 +3367,7 @@ impl App {
                 self.inp.drain(..i);
                 self.cur = 0
             }
-            KeyCode::Char('v') if ct => self.clipv(),
+            KeyCode::Char('v') if ct || k.modifiers.contains(Km::ALT) => self.clipv(),
             KeyCode::Char('g') if ct => self.edit = true,
             KeyCode::Char('b') if ct => self.tbg(),
             KeyCode::Down if self.inp.is_empty() && self.hi.is_none() && !self.tasks.is_empty() => {
@@ -3517,9 +3548,9 @@ pub fn localfiles(q: &str) -> Vec<String> {
             }
             let rel = p
                 .strip_prefix(&root)
-                .map(|x| x.to_string_lossy().to_string())
+                .map(|x| x.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if p.is_dir() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
                 all.push(format!("{rel}/"));
                 if all.len() < 20000 {
                     st.push(p);
@@ -5287,7 +5318,7 @@ pub fn bgfile() -> String {
 
 fn ttl(a: &App) -> String {
     let d = match (a.proj.is_empty(), a.stitle.is_empty()) {
-        (true, true) => a.cwd.rsplit('/').next().unwrap_or("").to_string(),
+        (true, true) => a.cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
         (true, false) => a.stitle.clone(),
         (false, true) => a.proj.clone(),
         (false, false) => format!("{} · {}", a.proj, a.stitle),

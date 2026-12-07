@@ -371,10 +371,10 @@ fn newer(a: &str, b: &str) -> bool {
 }
 
 fn release() -> Up {
-    let Some(curl) = sys::which("curl") else {
+    let Some(curl) = sys::systool("curl") else {
         return Up::Skip("needs curl".into());
     };
-    let Some(tar) = sys::which("tar") else {
+    let Some(tar) = sys::systool("tar") else {
         return Up::Skip("needs tar".into());
     };
     // lint-allow(drop-call-result): a stamp that cannot be saved only means the next start checks again

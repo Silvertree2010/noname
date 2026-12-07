@@ -38,7 +38,14 @@ pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::
 
 /// Shortens `p` to `~…` when it is the home folder `h` or inside it (never at a partial name such as `/home/al` in `/home/alice`).
 pub fn tilde(p: &str, h: &str) -> Option<String> {
-    let r = p.strip_prefix(h).filter(|_| !h.is_empty())?;
+    let r = if cfg!(windows) {
+        p.get(..h.len())
+            .filter(|x| x.eq_ignore_ascii_case(h))
+            .map(|_| &p[h.len()..])
+    } else {
+        p.strip_prefix(h)
+    }
+    .filter(|_| !h.is_empty())?;
     (r.is_empty() || r.starts_with(['/', '\\'])).then(|| format!("~{r}"))
 }
 
@@ -109,6 +116,21 @@ pub fn bin(b: &str) -> std::ffi::OsString {
     which(b)
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| b.into())
+}
+
+/// A Windows system tool (`tar`, `curl`) from `System32`, so the zip-capable bsdtar is used
+/// even when Git's GNU tools come first in `PATH`; elsewhere, or when it is missing, `which`.
+pub fn systool(b: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Ok(r) = std::env::var("SystemRoot") {
+        let p = std::path::Path::new(&r)
+            .join("System32")
+            .join(format!("{b}.exe"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    which(b)
 }
 
 /// Finds the executable `b`: searches `PATH` plus the usual user install folders (cargo, `~/.local/bin`, Homebrew, snap).
@@ -254,6 +276,53 @@ pub fn term(id: i32) {
     kill(id)
 }
 
+/// The secret of the generic Windows credential `target` (Credential Manager, `cmdkey /generic:`).
+#[cfg(windows)]
+pub fn cred(target: &str) -> Option<String> {
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+    };
+    let t: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: `t` is NUL-terminated and outlives the call; on success `p` points to a block the
+    // system owns until CredFree, and the blob is read only within its stated size.
+    let b = unsafe {
+        if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 || p.is_null() {
+            return None;
+        }
+        let c = &*p;
+        let b = if c.CredentialBlob.is_null() {
+            vec![]
+        } else {
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+        };
+        CredFree(p as _);
+        b
+    };
+    let s = if b.len() % 2 == 0 && b.iter().skip(1).step_by(2).all(|&x| x == 0) {
+        let w: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| u16::from_le_bytes(*x))
+            .collect();
+        String::from_utf16_lossy(&w)
+    } else {
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Ends every child adopted into noname's job object at once; false when there is no job.
+#[cfg(windows)]
+pub fn killjob() -> bool {
+    let j = job();
+    // SAFETY: `j` is the job handle created in `job()`, open for the whole process; the call
+    // only ends the processes assigned to it.
+    j != 0 && unsafe { win::TerminateJobObject(j as _, 1) } != 0
+}
+
 /// Forcibly ends process `id` and its children with `taskkill`.
 #[cfg(windows)]
 pub fn kill(id: i32) {
@@ -394,7 +463,7 @@ mod win {
     pub(super) use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
 }
 
@@ -498,7 +567,7 @@ pub fn resolve(p: &str) -> PathBuf {
     if p == "~" {
         return PathBuf::from(home());
     }
-    if let Some(r) = p.strip_prefix("~/") {
+    if let Some(r) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
         return PathBuf::from(home()).join(r);
     }
     let q = std::path::Path::new(p);

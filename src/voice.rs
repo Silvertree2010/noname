@@ -194,14 +194,14 @@ pub(crate) fn fetch(m: &'static Model) -> Receiver<Result<(), String>> {
 }
 
 fn get(m: &Model) -> Result<(), String> {
-    let curl = sys::which("curl").ok_or("needs curl")?;
+    let curl = sys::systool("curl").ok_or("needs curl")?;
     let d = dir();
     // lint-allow(flattened-error): the error type is a String shown to the user
     std::fs::create_dir_all(&d).map_err(|e| format!("no voice folder: {e}"))?;
     sweep();
     if cli(m.cli).is_none() {
         let (name, sha) = engine().ok_or("no whisper.cpp build for this system")?;
-        let tar = sys::which("tar").ok_or("needs tar")?;
+        let tar = sys::systool("tar").ok_or("needs tar")?;
         let arc = d.join(format!("{name}.{}.part", std::process::id()));
         dl(&curl, &format!("{WCPP}{name}"), &arc, sha)?;
         let r = unpack(&tar, &arc, &d, m.cli);

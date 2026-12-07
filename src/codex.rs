@@ -607,7 +607,7 @@ impl App {
                         let p: Vec<String> = ch.iter().map(|c| sv(c, "path")).collect();
                         let p = p
                             .iter()
-                            .map(|x| x.rsplit('/').next().unwrap_or(x).to_string())
+                            .map(|x| x.rsplit(['/', '\\']).next().unwrap_or(x).to_string())
                             .collect::<Vec<_>>()
                             .join(", ");
                         (Tk::Edit, "edit".to_string(), p)
@@ -621,7 +621,7 @@ impl App {
                     _ if done => St::Ok,
                     _ => St::Run,
                 };
-                let out = sv(it, "aggregated_output");
+                let out = crate::live::strip_pub(&sv(it, "aggregated_output"));
                 let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
                 let sum = match (ty.as_str(), st) {
                     ("command_execution", St::Err) => {

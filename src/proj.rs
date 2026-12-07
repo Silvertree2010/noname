@@ -62,7 +62,7 @@ fn rm(p: impl AsRef<Path>) {
 }
 
 fn expand(p: &str) -> String {
-    match p.strip_prefix("~/") {
+    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
         Some(r) => format!("{}/{r}", sys::home()),
         None if p == "~" => sys::home(),
         None => p.to_string(),
@@ -93,7 +93,7 @@ pub(crate) fn parse(text: &str) -> Vec<(String, Vec<String>)> {
             skip.push(n.trim().to_lowercase());
         } else if let Some(g) = l.strip_prefix("scan ") {
             let g = expand(g.trim().trim_end_matches('*'));
-            let (dir, pre) = match g.rfind('/') {
+            let (dir, pre) = match g.rfind(['/', '\\']) {
                 Some(i) => (&g[..i.max(1)], &g[i + 1..]),
                 None => (".", g.as_str()),
             };

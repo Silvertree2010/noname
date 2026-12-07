@@ -98,18 +98,24 @@ fn tsvc() -> String {
 
 pub(crate) fn work_token() -> Option<String> {
     let s = tsvc();
-    if cfg!(windows) {
-        return None;
-    }
+    #[cfg(windows)]
+    let t = crate::sys::cred(&s);
+    #[cfg(not(windows))]
+    let t = keyring(&s);
+    t
+}
+
+#[cfg(not(windows))]
+fn keyring(s: &str) -> Option<String> {
     let o = if cfg!(target_os = "macos") {
         Command::new("security")
-            .args(["find-generic-password", "-s", &s, "-w"])
+            .args(["find-generic-password", "-s", s, "-w"])
             .stderr(Stdio::null())
             .output()
             .ok()?
     } else {
         Command::new("secret-tool")
-            .args(["lookup", "service", &s])
+            .args(["lookup", "service", s])
             .stderr(Stdio::null())
             .output()
             .ok()?
@@ -140,18 +146,21 @@ fn tokenv(c: &mut Command) {
 
 pub(crate) fn killall() {
     let ks = KIDS.lock().map(|k| k.clone()).unwrap_or_default();
-    if cfg!(windows) {
+    #[cfg(windows)]
+    if !crate::sys::killjob() {
         for k in &ks {
             crate::sys::kill(*k);
         }
-        return;
     }
-    for k in &ks {
-        crate::sys::term(*k);
-    }
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    for k in &ks {
-        crate::sys::kill(*k);
+    #[cfg(unix)]
+    {
+        for k in &ks {
+            crate::sys::term(*k);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for k in &ks {
+            crate::sys::kill(*k);
+        }
     }
 }
 
@@ -450,7 +459,6 @@ fn noimg(s: &str) -> String {
     o.trim().to_string()
 }
 
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn strip_pub(s: &str) -> String {
     strip(s)
 }

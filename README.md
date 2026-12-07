@@ -74,7 +74,7 @@ Other flags go straight to `claude`.
 | `shift+tab` | cycle mode (manual, accept edits, plan, auto) | `/resume` | older sessions |
 | `ctrl+o` | details | `/btw` | side question |
 | `→` | accept suggestion | `/model` | cycle models |
-| `ctrl+v` | paste image | `/stats` | usage and stats tabs (`r` date range, `v` view) |
+| `ctrl+v`, `alt+v` | paste image | `/stats` | usage and stats tabs (`r` date range, `v` view) |
 | `ctrl+backspace` | delete word | `/tasks` | background tasks |
 | `ctrl+g` | edit in $EDITOR | `/mcp` | mcp servers |
 | `ctrl+b` | move to background | `/diff` | workspace diff |

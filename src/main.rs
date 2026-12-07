@@ -676,7 +676,7 @@ fn path_at(t: &[char], i: usize) -> Option<usize> {
         }
         let s: String = t[i..e].iter().collect();
         let ok = s.chars().count() >= 2
-            && (s.contains('/') || s.contains('.') || s.starts_with('~'))
+            && (s.contains(['/', '\\']) || s.contains('.') || s.starts_with('~'))
             && s.chars().any(|c| c.is_alphanumeric());
         (ok && noname::sys::exists(noname::sys::split_line(&s).0)).then_some(e)
     };
@@ -686,7 +686,7 @@ fn path_at(t: &[char], i: usize) -> Option<usize> {
     let mut best = None;
     for n in 0..=8 {
         best = hit(j).or(best);
-        if n == 8 || t.get(j) != Some(&' ') || !t[i..j].contains(&'/') {
+        if n == 8 || t.get(j) != Some(&' ') || !t[i..j].iter().any(|c| matches!(c, '/' | '\\')) {
             break;
         }
         j = word(j + 1);

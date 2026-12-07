@@ -289,13 +289,12 @@ pub fn clip() -> Clip {
     let sc = format!(
         "try\nset d to (the clipboard as «class PNGf»)\non error\nreturn \"none\"\nend try\nset f to open for access (POSIX file \"{p}\") with write permission\nset eof f to 0\nwrite d to f\nclose access f\nreturn \"ok\""
     );
-    if let Some(o) = out(Command::new("osascript").args(["-e", &sc])) {
-        if String::from_utf8_lossy(&o).trim() == "ok" {
-            if let Ok(b) = std::fs::read(&tmp) {
-                gone(&tmp, std::fs::remove_file(&tmp));
-                return Clip::Img(b);
-            }
-        }
+    if let Some(o) = out(Command::new("osascript").args(["-e", &sc]))
+        && String::from_utf8_lossy(&o).trim() == "ok"
+        && let Ok(b) = std::fs::read(&tmp)
+    {
+        gone(&tmp, std::fs::remove_file(&tmp));
+        return Clip::Img(b);
     }
     match out(&mut Command::new("pbpaste")) {
         Some(b) => text(b),
@@ -319,7 +318,91 @@ pub fn clip() -> Clip {
 }
 
 #[cfg(windows)]
+mod wclip {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+
+    /// What the clipboard holds, checked without starting PowerShell.
+    pub(super) enum Has {
+        Rich,
+        Text(String),
+        Nothing,
+    }
+
+    pub(super) fn probe(txt: bool) -> Option<Has> {
+        let png: Vec<u16> = "PNG\0".encode_utf16().collect();
+        // SAFETY: the format name is a NUL-terminated UTF-16 string that lives through the call.
+        let pf = unsafe { RegisterClipboardFormatW(png.as_ptr()) };
+        let rich = [CF_DIB, CF_BITMAP, CF_HDROP, pf]
+            .iter()
+            // SAFETY: IsClipboardFormatAvailable only reads the clipboard state.
+            .any(|&f| f != 0 && unsafe { IsClipboardFormatAvailable(f) } != 0);
+        if rich {
+            return Some(Has::Rich);
+        }
+        // SAFETY: as above.
+        if !txt || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+            return Some(Has::Nothing);
+        }
+        text().map(Has::Text)
+    }
+
+    fn text() -> Option<String> {
+        let mut open = false;
+        for _ in 0..10 {
+            // SAFETY: a null owner window is allowed; the clipboard is closed again below.
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                open = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !open {
+            return None;
+        }
+        // SAFETY: the clipboard is open; the handle belongs to it and is only locked, read up to
+        // its NUL terminator and unlocked here, never freed.
+        let s = unsafe {
+            let h: HANDLE = GetClipboardData(CF_UNICODETEXT);
+            let p = if h.is_null() {
+                std::ptr::null_mut()
+            } else {
+                GlobalLock(h)
+            } as *const u16;
+            let s = if p.is_null() {
+                None
+            } else {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                GlobalUnlock(h);
+                Some(s)
+            };
+            CloseClipboard();
+            s
+        };
+        s.map(|t| t.replace("\r\n", "\n"))
+    }
+}
+
+#[cfg(windows)]
 fn clip_win(txt: bool) -> Clip {
+    match wclip::probe(txt) {
+        Some(wclip::Has::Nothing) => return Clip::Empty,
+        Some(wclip::Has::Text(t)) => return text(t.into_bytes()),
+        _ => {}
+    }
     let tmp = std::env::temp_dir().join(format!("noname-clip-{}.png", std::process::id()));
     let p = tmp.to_string_lossy().replace('\'', "''");
     let sc = format!(

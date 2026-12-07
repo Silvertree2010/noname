@@ -220,7 +220,7 @@ pub(crate) fn build(
 }
 
 fn base(p: &str) -> String {
-    p.rsplit('/').next().unwrap_or(p).to_string()
+    p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
 }
 
 impl App {
@@ -340,11 +340,11 @@ impl App {
             "completed" => St::Ok,
             _ => St::Run,
         };
-        let out = if st == St::Err {
+        let out = crate::live::strip_pub(&if st == St::Err {
             sv(s, "error")
         } else {
             sv(s, "output")
-        };
+        });
         let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
         let exit = s["metadata"]["exit"].as_i64().unwrap_or(0);
         let sum = match (k, st) {
