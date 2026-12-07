@@ -165,29 +165,14 @@ pub struct Lsp {
     /// Lines of each open file as last sent, to turn UTF-16 positions back into character indexes.
     lines: HashMap<PathBuf, Vec<String>>,
     err: std::sync::Arc<std::sync::Mutex<String>>,
-    opts: Value,
 }
 
-/// Settings that keep a server from running code of the project it reads, for folders that are not trusted:
-/// rust-analyzer would otherwise run build scripts, proc macros and `cargo check`.
-fn safe(cmd: &str) -> Value {
-    match cmd {
-        "rust-analyzer" => json!({
-            "cargo": {"buildScripts": {"enable": false}},
-            "procMacro": {"enable": false},
-            "checkOnSave": false
-        }),
-        _ => Value::Null,
-    }
-}
-
-/// Whether server `cmd` may run code from the project (build scripts, the project's own
-/// tsserver, `Package.swift`, go toolchains) even with safe settings, so it only starts in trusted folders.
+/// Whether server `cmd` may run code chosen by the project, so it only starts in trusted folders.
+/// Nearly all do: rust-analyzer runs `cargo metadata` (which follows the project's toolchain file and
+/// cargo config) and build scripts, pyright and pylsp run the project's Python interpreter,
+/// typescript-language-server loads the project's tsserver. clangd only reads files.
 pub fn needs_trust(cmd: &str) -> bool {
-    !matches!(
-        cmd,
-        "rust-analyzer" | "clangd" | "pyright-langserver" | "basedpyright-langserver" | "pylsp"
-    )
+    cmd != "clangd"
 }
 
 fn trust_file() -> String {
@@ -257,13 +242,12 @@ fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
 }
 
 impl Lsp {
-    /// Starts the server `cmd` for the project at `root` and sends `initialize`; outside `trusted`
-    /// folders it gets settings that keep it from running the project's code.
+    /// Starts the server `cmd` for the project at `root` and sends `initialize`.
     ///
     /// # Errors
     ///
     /// Fails when the server cannot be started.
-    pub fn start(cmd: &[&str], root: &Path, trusted: bool) -> std::io::Result<Lsp> {
+    pub fn start(cmd: &[&str], root: &Path) -> std::io::Result<Lsp> {
         let mut c = Command::new(cmd[0]);
         c.args(&cmd[1..])
             .current_dir(root)
@@ -306,7 +290,6 @@ impl Lsp {
             ver: HashMap::new(),
             lines: HashMap::new(),
             err,
-            opts: if trusted { Value::Null } else { safe(cmd[0]) },
         };
         let caps = json!({
             "general": {"positionEncodings": ["utf-16"]},
@@ -325,7 +308,6 @@ impl Lsp {
                 "rootUri": uri(root),
                 "workspaceFolders": [{"uri": uri(root), "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}],
                 "capabilities": caps,
-                "initializationOptions": l.opts,
             }),
             Req::Init,
         )?;
@@ -492,16 +474,8 @@ impl Lsp {
         let method = v["method"].as_str();
         if let (Some(m), Some(id)) = (method, v.get("id")) {
             let result = if m == "workspace/configuration" {
-                let items = v["params"]["items"].as_array().cloned().unwrap_or_default();
-                Value::Array(
-                    items
-                        .iter()
-                        .map(|it| match it["section"].as_str() {
-                            Some("rust-analyzer") => self.opts.clone(),
-                            _ => Value::Null,
-                        })
-                        .collect(),
-                )
+                let n = v["params"]["items"].as_array().map_or(0, Vec::len);
+                Value::Array(vec![Value::Null; n])
             } else {
                 Value::Null
             };
@@ -651,14 +625,17 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_folders_get_safe_servers() {
-        assert!(!needs_trust("rust-analyzer"));
-        assert!(needs_trust("typescript-language-server"));
-        assert!(needs_trust("sourcekit-lsp"));
-        let o = safe("rust-analyzer");
-        assert_eq!(o["procMacro"]["enable"], false);
-        assert_eq!(o["cargo"]["buildScripts"]["enable"], false);
-        assert_eq!(o["checkOnSave"], false);
+    fn only_clangd_runs_in_untrusted_folders() {
+        assert!(!needs_trust("clangd"));
+        for c in [
+            "rust-analyzer",
+            "pyright-langserver",
+            "pylsp",
+            "typescript-language-server",
+            "gopls",
+        ] {
+            assert!(needs_trust(c), "{c}");
+        }
     }
 
     #[test]
@@ -687,7 +664,6 @@ mod tests {
             ver: HashMap::new(),
             lines: HashMap::new(),
             err: Default::default(),
-            opts: safe("rust-analyzer"),
         };
         l.lines
             .insert(PathBuf::from("/x.rs"), vec!["a😀bad".into()]);

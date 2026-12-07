@@ -351,14 +351,14 @@ impl Code {
                     self.nols.insert(lang);
                     self.msg = Some((
                         format!(
-                            "{} can run this project's code  ·  ctrl+k trusts the folder",
+                            "{} would run this project's code  ·  ctrl+k trusts the folder",
                             cmd[0]
                         ),
                         Instant::now(),
                     ));
                     continue;
                 }
-                match Lsp::start(&cmd, &self.tree.root, self.trust) {
+                match Lsp::start(&cmd, &self.tree.root) {
                     Ok(l) => {
                         self.servers.insert(lang, l);
                     }
@@ -581,7 +581,7 @@ impl Code {
         self.servers.clear();
         self.nols.clear();
         self.sent.clear();
-        self.say("folder trusted  ·  language servers restart with build scripts and checks");
+        self.say("folder trusted  ·  language servers start");
     }
 
     fn center(&mut self) {
@@ -1900,7 +1900,7 @@ impl Code {
             ("ctrl+space", "complete (also while typing)"),
             ("f12 / ctrl+o", "go to definition / jump back"),
             ("f8", "next problem"),
-            ("ctrl+k", "trust the folder: full language servers"),
+            ("ctrl+k", "trust the folder so language servers may start"),
             ("ctrl+z / ctrl+y", "undo / redo"),
             (
                 "ctrl+c / x / v",

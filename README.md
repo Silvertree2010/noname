@@ -102,7 +102,7 @@ Every Claude Code command and skill works as usual, except Claude Code's own `/v
 
 The gutter shows git changes against `HEAD`, and the status line shows the branch. When a language server is installed (rust-analyzer, clangd, gopls, pyright, typescript-language-server and a few others), errors and warnings are underlined, completions pop up while you type (`ctrl+space` asks for them), `f12` jumps to a definition and `ctrl+o` jumps back, and `f8` goes to the next problem. `ctrl+t` searches text in all files (ripgrep, or `git grep` without it).
 
-Language servers never run a project's code until you trust its folder with `ctrl+k` (remembered in `trusted` in the config folder). Before that, rust-analyzer starts without build scripts, proc macros and `cargo check`, clangd and pyright start as usual, and servers that would run project code (typescript-language-server, gopls, sourcekit-lsp, lua-language-server) stay off.
+Language servers can run a project's code (rust-analyzer runs build scripts and follows the project's toolchain and cargo config, pyright and pylsp run its Python, typescript-language-server loads its tsserver), so they only start once you trust the folder with `ctrl+k`. Trusted folders are kept in `trusted` in the config folder. clangd only reads files and starts everywhere.
 
 ### Extras
 
