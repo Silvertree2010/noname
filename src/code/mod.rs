@@ -2,10 +2,12 @@
 //! with ctrl+e or `/code`, or on its own with `noname code [path]`.
 
 pub mod buf;
+pub mod diff;
 pub mod hl;
+pub mod lsp;
 pub mod tree;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -17,9 +19,11 @@ use ratatui::style::{Modifier, Style};
 
 use crate::pal::{BASE, CY, FA, FG, GR, L2, LI, MU, PE, RD, WH};
 use crate::{K, Ke, M, st};
-use buf::{Buf, col};
+use buf::{Buf, Pos, col};
+use diff::Mark;
 use hl::{Carry, Tok};
-use tree::{Git, Tree};
+use lsp::{Diag, Item, Lsp, Sev};
+use tree::{Git, Hit, Tree};
 
 /// Width of the file tree when it is shown.
 const TREEW: u16 = 30;
@@ -27,6 +31,10 @@ const TREEW: u16 = 30;
 const POLL: Duration = Duration::from_millis(400);
 /// How often the git marks are refreshed.
 const GPOLL: Duration = Duration::from_secs(3);
+/// How often edited files are sent to the language server.
+const SYNC: Duration = Duration::from_millis(250);
+/// Rows of the completion list.
+const CROWS: usize = 8;
 
 /// What the code view asks the app to do after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,6 +63,27 @@ enum Prompt {
     },
     Find(String),
     Goto(String),
+    Grep {
+        q: String,
+        hits: Vec<Hit>,
+        sel: usize,
+    },
+}
+
+struct Comp {
+    items: Vec<Item>,
+    shown: Vec<usize>,
+    sel: usize,
+    at: Pos,
+}
+
+/// Git marks of a file and the buffer revision they were computed for.
+type Marks = (u64, Vec<Option<Mark>>);
+
+struct Snap {
+    st: HashMap<PathBuf, Git>,
+    branch: Option<String>,
+    heads: HashMap<PathBuf, Vec<String>>,
 }
 
 /// State of the code view; it lives as long as noname runs, so files, cursors and the tree stay as they were.
@@ -70,7 +99,20 @@ pub struct Code {
     clip: String,
     files: Option<Vec<String>>,
     git: HashMap<PathBuf, Git>,
-    grx: Option<Receiver<HashMap<PathBuf, Git>>>,
+    grx: Option<Receiver<Snap>>,
+    branch: Option<String>,
+    heads: HashMap<PathBuf, Vec<String>>,
+    gm: std::cell::RefCell<HashMap<PathBuf, Marks>>,
+    srx: Option<Receiver<Vec<Hit>>>,
+    ls: bool,
+    servers: HashMap<&'static str, Lsp>,
+    nols: HashSet<&'static str>,
+    sent: HashMap<PathBuf, u64>,
+    stime: Instant,
+    diags: HashMap<PathBuf, Vec<Diag>>,
+    comp: Option<Comp>,
+    jumps: Vec<(PathBuf, Pos)>,
+    tsel: Option<usize>,
     gt: Option<Instant>,
     pt: Instant,
     last_q: String,
@@ -123,6 +165,19 @@ impl Code {
             files: None,
             git: HashMap::new(),
             grx: None,
+            branch: None,
+            heads: HashMap::new(),
+            gm: std::cell::RefCell::new(HashMap::new()),
+            srx: None,
+            ls: true,
+            servers: HashMap::new(),
+            nols: HashSet::new(),
+            sent: HashMap::new(),
+            stime: Instant::now(),
+            diags: HashMap::new(),
+            comp: None,
+            jumps: Vec::new(),
+            tsel: None,
             gt: None,
             pt: Instant::now(),
             last_q: String::new(),
@@ -184,18 +239,43 @@ impl Code {
         if let Some(rx) = &self.grx
             && let Ok(m) = rx.try_recv()
         {
-            self.git = m;
+            self.git = m.st;
+            self.branch = m.branch;
+            if self.heads != m.heads {
+                self.heads = m.heads;
+                self.gm.borrow_mut().clear();
+            }
             self.grx = None;
+        }
+        if let Some(rx) = &self.srx
+            && let Ok(v) = rx.try_recv()
+        {
+            if let Some(Prompt::Grep { hits, sel, .. }) = &mut self.prompt {
+                *hits = v;
+                *sel = 0;
+            }
+            self.srx = None;
         }
         if self.grx.is_none() && self.gt.is_none_or(|t| t.elapsed() >= GPOLL) {
             self.gt = Some(Instant::now());
             let (tx, rx) = channel();
             let root = self.tree.root.clone();
+            let open: Vec<PathBuf> = self.tabs.iter().map(|b| b.path.clone()).collect();
             std::thread::spawn(move || {
-                let _ = tx.send(tree::status(&root));
+                let heads = open
+                    .into_iter()
+                    .filter_map(|p| tree::head(&p).map(|h| (p, h)))
+                    .collect();
+                let snap = Snap {
+                    st: tree::status(&root),
+                    branch: tree::branch(&root),
+                    heads,
+                };
+                let _ = tx.send(snap);
             });
             self.grx = Some(rx);
         }
+        self.lsp_tick();
         if self.pt.elapsed() < POLL {
             return;
         }
@@ -250,6 +330,368 @@ impl Code {
         self.view = (rows.max(1), cols.max(1));
     }
 
+    fn lsp_tick(&mut self) {
+        if !self.ls {
+            return;
+        }
+        let due = self.stime.elapsed() >= SYNC;
+        for b in &self.tabs {
+            let lang = b.lang.name;
+            if self.nols.contains(lang) {
+                continue;
+            }
+            if !self.servers.contains_key(lang) {
+                let Some(cmd) = lsp::server(lang) else {
+                    self.nols.insert(lang);
+                    continue;
+                };
+                match Lsp::start(&cmd, &self.tree.root) {
+                    Ok(l) => {
+                        self.servers.insert(lang, l);
+                    }
+                    Err(e) => {
+                        self.nols.insert(lang);
+                        self.msg = Some((format!("{} did not start: {e}", cmd[0]), Instant::now()));
+                        continue;
+                    }
+                }
+            }
+            if self.sent.get(&b.path) == Some(&b.rev) || (!due && self.sent.contains_key(&b.path)) {
+                continue;
+            }
+            if let Some(l) = self.servers.get_mut(lang) {
+                if let Err(e) = l.sync(&b.path, lang, &b.l) {
+                    self.msg = Some((format!("language server: {e}"), Instant::now()));
+                }
+                self.sent.insert(b.path.clone(), b.rev);
+                self.stime = Instant::now();
+            }
+        }
+        let mut ev = Vec::new();
+        let mut gone = Vec::new();
+        for (lang, l) in &mut self.servers {
+            ev.extend(l.poll());
+            if l.dead() {
+                gone.push(*lang);
+            }
+        }
+        for lang in gone {
+            self.servers.remove(lang);
+            self.nols.insert(lang);
+            self.sent.retain(|p, _| {
+                self.tabs
+                    .iter()
+                    .any(|b| &b.path == p && b.lang.name != lang)
+            });
+        }
+        for e in ev {
+            match e {
+                lsp::Event::Diags(p, d) => {
+                    self.diags.insert(p, d);
+                }
+                lsp::Event::Items(p, at, items) => self.got_items(&p, at, items),
+                lsp::Event::Def(p, at) => {
+                    if let Some(b) = self.tabs.get(self.act) {
+                        self.jumps.push((b.path.clone(), b.cur));
+                    }
+                    self.open(&p);
+                    if let Some(b) = self.cur() {
+                        b.goto(at);
+                    }
+                    self.center();
+                }
+                lsp::Event::Note(m) => self.say(m),
+            }
+        }
+    }
+
+    fn server(&mut self) -> Option<(&mut Lsp, &Buf)> {
+        let b = self.tabs.get(self.act)?;
+        let l = self.servers.get_mut(b.lang.name)?;
+        if self.sent.get(&b.path) != Some(&b.rev) {
+            if let Err(e) = l.sync(&b.path, b.lang.name, &b.l) {
+                self.msg = Some((format!("language server: {e}"), Instant::now()));
+                return None;
+            }
+            self.sent.insert(b.path.clone(), b.rev);
+        }
+        Some((l, b))
+    }
+
+    fn ask_items(&mut self) {
+        if let Some((l, b)) = self.server()
+            && let Err(e) = l.complete(&b.path, b.cur)
+        {
+            self.say(format!("language server: {e}"));
+        }
+    }
+
+    fn word_start(b: &Buf) -> Pos {
+        let (y, x) = b.cur;
+        let n = b.l[y]
+            .chars()
+            .take(x)
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || **c == '_')
+            .count();
+        (y, x - n)
+    }
+
+    fn got_items(&mut self, p: &Path, at: Pos, items: Vec<Item>) {
+        let Some(b) = self.tabs.get(self.act) else {
+            return;
+        };
+        if b.path != p || b.cur.0 != at.0 || b.cur.1 < at.1 || items.is_empty() {
+            return;
+        }
+        let ws = Code::word_start(b);
+        self.comp = Some(Comp {
+            items,
+            shown: Vec::new(),
+            sel: 0,
+            at: ws,
+        });
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let Some(b) = self.tabs.get(self.act) else {
+            self.comp = None;
+            return;
+        };
+        let Some(c) = &mut self.comp else {
+            return;
+        };
+        if b.cur.0 != c.at.0 || b.cur.1 < c.at.1 {
+            self.comp = None;
+            return;
+        }
+        let pre: String = b.l[b.cur.0]
+            .chars()
+            .skip(c.at.1)
+            .take(b.cur.1 - c.at.1)
+            .collect();
+        let lp = pre.to_lowercase();
+        let mut v: Vec<(i64, usize)> = c
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                let f = it.filter.to_lowercase();
+                if f.starts_with(&lp) {
+                    Some((1, i))
+                } else {
+                    tree::score(&f, &lp).map(|_| (0, i))
+                }
+            })
+            .collect();
+        let items = &c.items;
+        v.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| items[a.1].sort.cmp(&items[b.1].sort))
+                .then(a.1.cmp(&b.1))
+        });
+        c.shown = v.into_iter().map(|x| x.1).collect();
+        c.sel = 0;
+        if c.shown.is_empty() || (c.shown.len() == 1 && c.items[c.shown[0]].text == pre) {
+            self.comp = None;
+        }
+    }
+
+    fn accept(&mut self) {
+        let Some(c) = self.comp.take() else {
+            return;
+        };
+        let Some(&i) = c.shown.get(c.sel) else {
+            return;
+        };
+        let t = c.items[i].text.clone();
+        if let Some(b) = self.cur() {
+            let cur = b.cur;
+            b.splice(c.at, cur, &t);
+        }
+        self.follow();
+    }
+
+    fn ckey(&mut self, k: &Ke) -> bool {
+        let Some(c) = &mut self.comp else {
+            return false;
+        };
+        let n = c.shown.len().max(1);
+        match k.code {
+            K::Up => c.sel = (c.sel + n - 1) % n,
+            K::Down => c.sel = (c.sel + 1) % n,
+            K::PageUp => c.sel = c.sel.saturating_sub(CROWS),
+            K::PageDown => c.sel = (c.sel + CROWS).min(n - 1),
+            K::Tab | K::Enter => self.accept(),
+            K::Esc => self.comp = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn typed(&mut self, ch: char) {
+        let Some(b) = self.tabs.get(self.act) else {
+            return;
+        };
+        let before: Vec<char> = b.l[b.cur.0].chars().take(b.cur.1).collect();
+        let trig = ch == '.'
+            || (ch == ':' && before.len() >= 2 && before[before.len() - 2] == ':')
+            || (ch == '>' && before.len() >= 2 && before[before.len() - 2] == '-');
+        let ident = ch.is_alphanumeric() || ch == '_';
+        if trig {
+            self.comp = None;
+            self.ask_items();
+        } else if ident {
+            let ws = Code::word_start(b);
+            if b.cur.1 - ws.1 >= 2 || self.comp.is_some() {
+                self.refilter();
+                self.ask_items();
+            }
+        } else {
+            self.comp = None;
+        }
+    }
+
+    fn center(&mut self) {
+        let h = self.view.0;
+        if let Some(b) = self.cur()
+            && (b.cur.0 < b.top || b.cur.0 >= b.top + h)
+        {
+            b.top = b.cur.0.saturating_sub(h / 3);
+        }
+        self.follow();
+    }
+
+    fn next_diag(&mut self) {
+        let Some(b) = self.tabs.get(self.act) else {
+            return;
+        };
+        let Some(ds) = self.diags.get(&b.path).filter(|d| !d.is_empty()) else {
+            self.say("no problems in this file");
+            return;
+        };
+        let mut v: Vec<&Diag> = ds.iter().collect();
+        v.sort_by_key(|d| d.a);
+        let worst = v.iter().map(|d| d.sev).min().unwrap_or(Sev::Info);
+        let v: Vec<&Diag> = v.into_iter().filter(|d| d.sev == worst).collect();
+        let d = v
+            .iter()
+            .find(|d| d.a > b.cur)
+            .or(v.first())
+            .map(|d| (*d).clone());
+        if let Some(d) = d {
+            if let Some(b) = self.cur() {
+                b.goto(d.a);
+            }
+            self.center();
+        }
+    }
+
+    fn definition(&mut self) {
+        match self.server() {
+            Some((l, b)) => {
+                if let Err(e) = l.definition(&b.path, b.cur) {
+                    self.say(format!("language server: {e}"));
+                }
+            }
+            None => self.say("no language server for this file"),
+        }
+    }
+
+    fn back(&mut self) {
+        if let Some((p, at)) = self.jumps.pop() {
+            self.open(&p);
+            if let Some(b) = self.cur() {
+                b.goto(at);
+            }
+            self.center();
+        }
+    }
+
+    fn marks(&self, b: &Buf) -> Vec<Option<Mark>> {
+        let Some(h) = self.heads.get(&b.path) else {
+            return Vec::new();
+        };
+        let mut gm = self.gm.borrow_mut();
+        if let Some((r, m)) = gm.get(&b.path)
+            && *r == b.rev
+        {
+            return m.clone();
+        }
+        let m = diff::marks(h, &b.l);
+        gm.insert(b.path.clone(), (b.rev, m.clone()));
+        m
+    }
+
+    /// Fills in git marks, diagnostics and a completion list without git or a language server, for `--dump` screenshots.
+    pub fn demo(&mut self) {
+        let Some(b) = self.tabs.get(self.act) else {
+            return;
+        };
+        let (p, y) = (b.path.clone(), b.cur.0);
+        let at = (y.saturating_sub(40)..y)
+            .rev()
+            .find_map(|k| {
+                b.l[k]
+                    .find(".chars()")
+                    .map(|i| (k, b.l[k][..i].chars().count() + 1))
+            })
+            .unwrap_or((y, b.len(y)));
+        let y = at.0.saturating_sub(14);
+        let mut h = b.l.clone();
+        h[y] = format!("{} // old", h[y]);
+        h.insert(y + 3, "    removed();".into());
+        h.remove(y + 5);
+        self.heads.insert(p.clone(), h);
+        self.branch = Some("code-view".into());
+        let e = y + 8;
+        let ind = b.l[e].len() - b.l[e].trim_start().len();
+        let w = y + 12;
+        let wi = b.l[w].len() - b.l[w].trim_start().len();
+        self.diags.insert(
+            p.clone(),
+            vec![
+                Diag {
+                    a: (e, ind),
+                    b: (e, b.len(e)),
+                    sev: Sev::Error,
+                    msg: "mismatched types: expected `Carry`, found `bool`".into(),
+                },
+                Diag {
+                    a: (w, wi),
+                    b: (w, b.len(w)),
+                    sev: Sev::Warn,
+                    msg: "unused variable".into(),
+                },
+            ],
+        );
+        let it = |l: &str, d: &str| Item {
+            label: l.into(),
+            detail: d.into(),
+            text: l.into(),
+            filter: l.into(),
+            sort: String::new(),
+        };
+        self.comp = Some(Comp {
+            items: vec![
+                it("chars", "fn(&self) -> Chars<'_>"),
+                it("char_indices", "fn(&self) -> CharIndices<'_>"),
+                it("contains", "fn(&self, pat: P) -> bool"),
+                it("clone", "fn(&self) -> Self"),
+            ],
+            shown: vec![0, 1, 2, 3],
+            sel: 0,
+            at,
+        });
+        if let Some(b) = self.cur() {
+            b.goto((e, ind + 2));
+            b.goto((at.0, at.1 + 2));
+        }
+    }
+
     fn follow(&mut self) {
         let (h, w) = self.view;
         if let Some(b) = self.cur() {
@@ -263,7 +705,10 @@ impl Code {
         if let Some(p) = &mut self.prompt {
             let one = s.lines().next().unwrap_or("");
             match p {
-                Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) => q.push_str(one),
+                Prompt::Open { q, .. }
+                | Prompt::Find(q)
+                | Prompt::Goto(q)
+                | Prompt::Grep { q, .. } => q.push_str(one),
             }
             self.requery();
             return;
@@ -277,6 +722,20 @@ impl Code {
     }
 
     fn requery(&mut self) {
+        if let Some(Prompt::Grep { q, hits, .. }) = &mut self.prompt {
+            if q.chars().count() < 2 {
+                hits.clear();
+                self.srx = None;
+                return;
+            }
+            let (tx, rx) = channel();
+            let (root, q) = (self.tree.root.clone(), q.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(tree::grep(&root, &q));
+            });
+            self.srx = Some(rx);
+            return;
+        }
         if let Some(Prompt::Open { q, hits, sel }) = &mut self.prompt {
             let fs = self
                 .files
@@ -307,8 +766,22 @@ impl Code {
             self.pkey(k);
             return Out::Stay;
         }
+        if self.focus == Focus::Edit && self.ckey(&k) {
+            return Out::Stay;
+        }
         match k.code {
             K::F(1) => self.help = true,
+            K::F(8) => self.next_diag(),
+            K::F(12) => self.definition(),
+            K::Char('o') if ct => self.back(),
+            K::Char(' ') if ct && self.focus == Focus::Edit => self.ask_items(),
+            K::Char('t') if ct => {
+                self.prompt = Some(Prompt::Grep {
+                    q: String::new(),
+                    hits: Vec::new(),
+                    sel: 0,
+                });
+            }
             K::Char('q') if ct => {
                 if self.solo && self.dirty() && self.confirm != Some("quit") {
                     self.confirm = Some("quit");
@@ -391,6 +864,15 @@ impl Code {
         }
         let b = self.tabs.remove(self.act);
         self.hc.borrow_mut().remove(&b.path);
+        self.gm.borrow_mut().remove(&b.path);
+        self.sent.remove(&b.path);
+        self.diags.remove(&b.path);
+        self.comp = None;
+        if let Some(l) = self.servers.get_mut(b.lang.name)
+            && let Err(e) = l.close(&b.path)
+        {
+            self.say(format!("language server: {e}"));
+        }
         self.act = self.act.min(self.tabs.len().saturating_sub(1));
         if self.tabs.is_empty() {
             self.focus = Focus::Tree;
@@ -411,8 +893,15 @@ impl Code {
         match b.save(force) {
             Ok(()) => {
                 self.hc.borrow_mut().remove(&b.path);
+                let p = b.path.clone();
+                let lang = b.lang.name;
                 self.say(format!("saved {name}"));
                 self.gt = None;
+                if let Some(l) = self.servers.get_mut(lang)
+                    && let Err(e) = l.saved(&p)
+                {
+                    self.say(format!("language server: {e}"));
+                }
             }
             Err(e) if e.to_string() == "changed on disk" => {
                 self.confirm = Some("save");
@@ -460,7 +949,9 @@ impl Code {
             return;
         };
         let q = match p {
-            Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) => q,
+            Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) | Prompt::Grep { q, .. } => {
+                q
+            }
         };
         match k.code {
             K::Esc => {
@@ -472,8 +963,14 @@ impl Code {
             }
             K::Char(c) if !k.modifiers.contains(M::CONTROL) => q.push(c),
             K::Up | K::Down => {
-                if let Some(Prompt::Open { hits, sel, .. }) = &mut self.prompt {
-                    let n = hits.len().max(1);
+                let n = match &self.prompt {
+                    Some(Prompt::Open { hits, .. }) => hits.len(),
+                    Some(Prompt::Grep { hits, .. }) => hits.len(),
+                    _ => 0,
+                }
+                .max(1);
+                if let Some(Prompt::Open { sel, .. } | Prompt::Grep { sel, .. }) = &mut self.prompt
+                {
                     *sel = if k.code == K::Up {
                         (*sel + n - 1) % n
                     } else {
@@ -498,6 +995,25 @@ impl Code {
                         self.last_q = q.clone();
                         self.prompt = Some(Prompt::Find(q));
                         self.follow();
+                    }
+                    Some(Prompt::Grep { q, hits, sel }) => {
+                        if let Some(h) = hits.get(sel) {
+                            let p = self.tree.root.join(&h.rel);
+                            self.open(&p);
+                            let ql = q.to_lowercase();
+                            if let Some(b) = self.cur() {
+                                let x =
+                                    b.l.get(h.line)
+                                        .and_then(|l| {
+                                            let ll = l.to_lowercase();
+                                            ll.find(&ql).map(|i| ll[..i].chars().count())
+                                        })
+                                        .unwrap_or(0);
+                                b.goto((h.line, x));
+                            }
+                            self.last_q = q;
+                            self.center();
+                        }
                     }
                     Some(Prompt::Goto(q)) => {
                         if let Ok(n) = q.trim().parse::<usize>() {
@@ -647,6 +1163,11 @@ impl Code {
             _ => {}
         }
         self.follow();
+        match k.code {
+            K::Char(c) if !ct && !al => self.typed(c),
+            K::Backspace if self.comp.is_some() => self.refilter(),
+            _ => self.comp = None,
+        }
     }
 
     /// Handles a mouse event: wheel scrolls, a click picks a tab, a tree row or a text position.
@@ -655,6 +1176,7 @@ impl Code {
         let hs = self.hits;
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.comp = None;
                 let up = m.kind == MouseEventKind::ScrollUp;
                 if hit(hs.tree) {
                     let t = &mut self.tree;
@@ -697,7 +1219,15 @@ impl Code {
                         }
                         x += w;
                     }
+                } else if hit(hs.text) && m.column + 1 == hs.text.right() {
+                    let h = usize::from(hs.text.height.max(1));
+                    if let Some(b) = self.tabs.get_mut(self.act) {
+                        let n = b.l.len();
+                        let y = usize::from(m.row - hs.text.y);
+                        b.top = (y * n / h).saturating_sub(h / 2).min(n.saturating_sub(1));
+                    }
                 } else if hit(hs.text) {
+                    self.comp = None;
                     let Some(b) = self.tabs.get_mut(self.act) else {
                         return;
                     };
@@ -773,6 +1303,59 @@ impl Code {
         }
         let cur = self.draw_text(f, ed);
         self.draw_status(f, Rect::new(a.x, a.bottom() - 1, a.width, 1), chat);
+        if let Some(p) = cur
+            && self.prompt.is_none()
+            && self.focus == Focus::Edit
+        {
+            self.draw_comp(f, p);
+        }
+        if let Some(Prompt::Grep { q, hits, sel }) = &self.prompt {
+            let n = u16::try_from(hits.len().clamp(1, 14)).unwrap_or(14);
+            let w = (a.width * 4 / 5).max(40).min(a.width);
+            let h = (n + 2).min(a.height.saturating_sub(1));
+            let r = Rect::new(
+                a.x + (a.width - w) / 2,
+                a.bottom().saturating_sub(1 + h),
+                w,
+                h,
+            );
+            let r = panel(f, r, "search in files");
+            let b = f.buffer_mut();
+            if hits.is_empty() {
+                let t = if q.chars().count() < 2 {
+                    "type at least two letters"
+                } else {
+                    "nothing found"
+                };
+                b.set_stringn(r.x + 1, r.y, t, usize::from(r.width), st(FA()));
+            }
+            let n = usize::from(r.height);
+            let off = sel.saturating_sub(n.saturating_sub(1));
+            for (i, h) in hits.iter().enumerate().skip(off).take(n) {
+                let on = i == *sel;
+                let y = r.y + u16::try_from(i - off).unwrap_or(0);
+                let loc = format!("{}:{}", h.rel, h.line + 1);
+                b.set_stringn(r.x, y, if on { " › " } else { "   " }, 3, st(LI()));
+                let (x, _) = b.set_stringn(
+                    r.x + 3,
+                    y,
+                    &loc,
+                    usize::from(r.width.saturating_sub(3)),
+                    st(if on { WH() } else { MU() }).add_modifier(if on {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                );
+                b.set_stringn(
+                    x + 2,
+                    y,
+                    &h.text,
+                    usize::from(r.right().saturating_sub(x + 2)),
+                    st(FA()),
+                );
+            }
+        }
         if let Some(Prompt::Open { hits, sel, .. }) = &self.prompt {
             let n = u16::try_from(hits.len().clamp(1, 12)).unwrap_or(12);
             let w = (a.width * 2 / 3).max(40).min(a.width);
@@ -861,11 +1444,15 @@ impl Code {
     fn draw_tree(&mut self, f: &mut Frame, r: Rect) {
         let h = usize::from(r.height);
         let t = &mut self.tree;
-        if t.sel < t.top {
-            t.top = t.sel;
-        } else if t.sel >= t.top + h {
-            t.top = t.sel + 1 - h;
+        if self.tsel != Some(t.sel) {
+            self.tsel = Some(t.sel);
+            if t.sel < t.top {
+                t.top = t.sel;
+            } else if t.sel >= t.top + h {
+                t.top = t.sel + 1 - h;
+            }
         }
+        t.top = t.top.min(t.rows.len().saturating_sub(h));
         let open: Vec<&PathBuf> = self.tabs.iter().map(|b| &b.path).collect();
         let b = f.buffer_mut();
         for (i, row) in self
@@ -897,7 +1484,12 @@ impl Code {
             } else {
                 "  "
             };
+            let bad = self
+                .diags
+                .iter()
+                .any(|(p, d)| p.starts_with(&row.path) && d.iter().any(|x| x.sev == Sev::Error));
             let mut s = match self.git.get(&row.path) {
+                _ if bad => st(RD()),
                 Some(Git::New) => st(GR()),
                 Some(Git::Mod) => st(L2()),
                 None if row.dir => st(FG()),
@@ -922,6 +1514,15 @@ impl Code {
         }
         for y in r.top()..r.bottom() {
             b[(r.right() - 1, y)].set_char('│').set_fg(FA());
+        }
+        let (top, n) = (self.tree.top, self.tree.rows.len());
+        if n > h {
+            let th = (h * h / n).max(1);
+            let ty = (top * h / n).min(h - th);
+            for i in ty..ty + th {
+                let y = r.y + u16::try_from(i).unwrap_or(0);
+                b[(r.right() - 1, y)].set_char('┃').set_fg(MU());
+            }
         }
     }
 
@@ -955,6 +1556,8 @@ impl Code {
         let tw = usize::from(r.width.saturating_sub(gut + 1));
         let top = bf.top.min(bf.l.len().saturating_sub(1));
         let cs = self.carries(bf, top + h);
+        let gm = self.marks(bf);
+        let ds: &[Diag] = self.diags.get(&bf.path).map_or(&[], Vec::as_slice);
         let sel = bf.sel();
         let chg = bf.chg;
         let (cy, cx) = bf.cur;
@@ -964,14 +1567,26 @@ impl Code {
             let y = r.y + u16::try_from(k - top).unwrap_or(0);
             let mark = chg.is_some_and(|(a, z)| k >= a && k < z);
             let num = format!("{:>digits$} ", k + 1);
-            b.set_stringn(r.x, y, if mark { "▎" } else { " " }, 1, st(CY()));
-            b.set_stringn(
-                r.x + 1,
-                y,
-                &num,
-                usize::from(gut),
-                st(if k == cy { MU() } else { FA() }),
-            );
+            let (mc, ms) = if mark {
+                ("▎", CY())
+            } else {
+                match gm.get(k).copied().flatten() {
+                    Some(Mark::Add) => ("▎", GR()),
+                    Some(Mark::Mod) => ("▎", L2()),
+                    Some(Mark::Del) => ("▔", RD()),
+                    None => (" ", FA()),
+                }
+            };
+            b.set_stringn(r.x, y, mc, 1, st(ms));
+            let und = under(ds, k, line.chars().count());
+            let worst = und.iter().flatten().min().copied();
+            let nc = match worst {
+                Some(Sev::Error) => RD(),
+                Some(Sev::Warn) => L2(),
+                _ if k == cy => MU(),
+                _ => FA(),
+            };
+            b.set_stringn(r.x + 1, y, &num, usize::from(gut), st(nc));
             let (runs, _) = bf.lang.line(line, cs[k]);
             let mut toks = runs
                 .into_iter()
@@ -998,6 +1613,15 @@ impl Code {
                     if insel {
                         s = s.bg(crate::heat(2));
                     }
+                    if let Some(v) = und.get(i).copied().flatten() {
+                        s = s
+                            .add_modifier(Modifier::UNDERLINED)
+                            .underline_color(match v {
+                                Sev::Error => RD(),
+                                Sev::Warn => L2(),
+                                Sev::Info => FA(),
+                            });
+                    }
                     let sx = x0 + u16::try_from(c.saturating_sub(bf.left)).unwrap_or(0);
                     if ch == '\t' {
                         let n = w.min(bf.left + tw - c.max(bf.left));
@@ -1022,7 +1646,82 @@ impl Code {
                 }
             }
         }
+        let n = bf.l.len();
+        let errs: Vec<usize> = ds
+            .iter()
+            .filter(|d| d.sev == Sev::Error)
+            .map(|d| d.a.0)
+            .collect();
+        bar(b, Rect::new(r.right() - 1, r.y, 1, r.height), top, n, &errs);
         cpos
+    }
+
+    fn draw_comp(&self, f: &mut Frame, at: Position) {
+        let Some(c) = &self.comp else {
+            return;
+        };
+        let a = f.area();
+        let n = c.shown.len().min(CROWS);
+        if n == 0 {
+            return;
+        }
+        let off = c.sel.saturating_sub(n - 1);
+        let rows: Vec<&Item> = c.shown[off..off + n].iter().map(|&i| &c.items[i]).collect();
+        let lw = rows
+            .iter()
+            .map(|i| i.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(32);
+        let dw = rows
+            .iter()
+            .map(|i| i.detail.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(30);
+        let w = u16::try_from(lw + dw + if dw > 0 { 5 } else { 2 })
+            .unwrap_or(40)
+            .min(a.width);
+        let h = u16::try_from(n).unwrap_or(1);
+        let back = self
+            .tabs
+            .get(self.act)
+            .map_or(0, |b| b.cur.1.saturating_sub(c.at.1));
+        let cx = at.x.saturating_sub(u16::try_from(back).unwrap_or(0));
+        let x = cx.saturating_sub(1).min(a.right().saturating_sub(w));
+        let y = if at.y + 1 + h <= a.bottom().saturating_sub(1) {
+            at.y + 1
+        } else {
+            at.y.saturating_sub(h)
+        };
+        let r = Rect::new(x, y, w, h);
+        f.render_widget(ratatui::widgets::Clear, r);
+        let b = f.buffer_mut();
+        for (k, it) in rows.iter().enumerate() {
+            let on = off + k == c.sel;
+            let bg = crate::heat(if on { 2 } else { 1 });
+            let yy = r.y + u16::try_from(k).unwrap_or(0);
+            for xx in r.left()..r.right() {
+                b[(xx, yy)].reset();
+                b[(xx, yy)].set_bg(bg);
+            }
+            let ls = if on {
+                st(WH()).add_modifier(Modifier::BOLD)
+            } else {
+                st(FG())
+            };
+            b.set_stringn(r.x + 1, yy, &it.label, lw, ls.bg(bg));
+            if dw > 0 {
+                let dx = r.x + 1 + u16::try_from(lw + 2).unwrap_or(0);
+                b.set_stringn(
+                    dx,
+                    yy,
+                    &it.detail,
+                    usize::from(r.right().saturating_sub(dx + 1)),
+                    st(if on { MU() } else { FA() }).bg(bg),
+                );
+            }
+        }
     }
 
     fn draw_status(&mut self, f: &mut Frame, r: Rect, chat: &str) {
@@ -1040,6 +1739,7 @@ impl Code {
                 Prompt::Open { q, .. } => ("open", q, "↑↓ pick  ·  enter open  ·  esc"),
                 Prompt::Find(q) => ("find", q, "enter next  ·  shift+enter back  ·  esc"),
                 Prompt::Goto(q) => ("line", q, "enter go  ·  esc"),
+                Prompt::Grep { q, .. } => ("search", q, "↑↓ pick  ·  enter open  ·  esc"),
             };
             let (x, _) = b.set_stringn(
                 r.x + 1,
@@ -1073,37 +1773,84 @@ impl Code {
                 warn = true;
             }
         }
+        let mut sev = None;
         if let Some((m, _)) = &self.msg {
             if !left.is_empty() {
                 left.push_str("  ·  ");
             }
             left.push_str(m);
+        } else if let Some(bf) = self.tabs.get(self.act)
+            && let Some(d) = self.diags.get(&bf.path).and_then(|ds| {
+                ds.iter()
+                    .filter(|d| d.a.0 <= bf.cur.0 && d.b.0 >= bf.cur.0)
+                    .min_by_key(|d| d.sev)
+            })
+        {
+            left.push_str("  ·  ");
+            left.push_str(&d.msg);
+            sev = Some(d.sev);
         }
         let mut right = Vec::new();
+        if let Some(bf) = self.tabs.get(self.act)
+            && let Some(ds) = self.diags.get(&bf.path)
+        {
+            let e = ds.iter().filter(|d| d.sev == Sev::Error).count();
+            let w = ds.iter().filter(|d| d.sev == Sev::Warn).count();
+            let mut v = Vec::new();
+            if e > 0 {
+                v.push(format!("{e} error{}", if e == 1 { "" } else { "s" }));
+            }
+            if w > 0 {
+                v.push(format!("{w} warning{}", if w == 1 { "" } else { "s" }));
+            }
+            if !v.is_empty() {
+                right.push((5, v.join(" ")));
+            }
+        }
+        if let Some(br) = &self.branch {
+            right.push((2, format!("⎇ {br}")));
+        }
         if let Some(bf) = self.tabs.get(self.act) {
-            right.push(format!(
+            let at = format!(
                 "ln {}, col {}",
                 bf.cur.0 + 1,
                 col(&bf.l[bf.cur.0], bf.cur.1) + 1
-            ));
-            right.push(bf.lang.name.to_string());
+            );
+            right.push((3, at));
+            right.push((0, bf.lang.name.to_string()));
         }
         if !chat.is_empty() {
-            right.push(chat.to_string());
+            right.push((1, chat.to_string()));
         }
-        right.push(if self.solo {
-            "f1 keys  ·  ctrl+q quit".into()
+        let keys = if self.solo {
+            "f1 keys  ·  ctrl+q quit"
         } else {
-            "f1 keys  ·  ctrl+e chat".into()
-        });
-        let rt = right.join("  ·  ");
+            "f1 keys  ·  ctrl+e chat"
+        };
+        right.push((4, keys.into()));
+        let join = |v: &[(u8, String)]| {
+            v.iter()
+                .map(|x| x.1.as_str())
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        while right.len() > 1 && join(&right).chars().count() + 40 > w {
+            if let Some(i) = right.iter().enumerate().min_by_key(|x| x.1.0).map(|x| x.0) {
+                right.remove(i);
+            }
+        }
+        let rt = join(&right);
         let rw = rt.chars().count();
         b.set_stringn(
             r.x + 1,
             r.y,
             &left,
             w.saturating_sub(rw + 4),
-            st(if warn { RD() } else { MU() }),
+            st(match (warn, sev) {
+                (true, _) | (_, Some(Sev::Error)) => RD(),
+                (_, Some(Sev::Warn)) => L2(),
+                _ => MU(),
+            }),
         );
         let rx = r.right().saturating_sub(u16::try_from(rw + 1).unwrap_or(0));
         b.set_stringn(rx, r.y, &rt, rw, st(FA()));
@@ -1119,6 +1866,10 @@ impl Code {
             ("alt+, alt+.", "previous / next tab (also ctrl+pgup/pgdn)"),
             ("ctrl+f", "find (enter next, shift+enter back)"),
             ("ctrl+g", "go to line"),
+            ("ctrl+t", "search text in all files"),
+            ("ctrl+space", "complete (also while typing)"),
+            ("f12 / ctrl+o", "go to definition / jump back"),
+            ("f8", "next problem"),
             ("ctrl+z / ctrl+y", "undo / redo"),
             (
                 "ctrl+c / x / v",
@@ -1155,6 +1906,53 @@ impl Code {
                 usize::from(r.width.saturating_sub(22)),
                 st(MU()),
             );
+        }
+    }
+}
+
+/// Severity of the diagnostic under each of the `n` characters of line `k`, worst first.
+fn under(ds: &[Diag], k: usize, n: usize) -> Vec<Option<Sev>> {
+    let mut v = vec![None; n];
+    for d in ds {
+        if d.a.0 > k || d.b.0 < k {
+            continue;
+        }
+        let a = if d.a.0 == k { d.a.1 } else { 0 };
+        let z = if d.b.0 == k { d.b.1 } else { n };
+        let (a, z) = if a >= z {
+            let a = a.min(n.saturating_sub(1));
+            (a, a + 1)
+        } else {
+            (a, z)
+        };
+        for s in v.iter_mut().take(z.min(n)).skip(a) {
+            if s.is_none_or(|x| d.sev < x) {
+                *s = Some(d.sev);
+            }
+        }
+    }
+    v
+}
+
+/// Draws a scrollbar for `n` lines starting at `top` into the one column `r`, with error marks on lines `errs`.
+fn bar(b: &mut ratatui::buffer::Buffer, r: Rect, top: usize, n: usize, errs: &[usize]) {
+    let h = usize::from(r.height);
+    if n <= h || h == 0 {
+        return;
+    }
+    let th = (h * h / n).max(1);
+    let ty = (top * h / n).min(h - th);
+    for i in 0..h {
+        let y = r.y + u16::try_from(i).unwrap_or(0);
+        let on = i >= ty && i < ty + th;
+        b[(r.x, y)]
+            .set_char(if on { '┃' } else { '│' })
+            .set_fg(if on { MU() } else { crate::heat(1) });
+    }
+    for &e in errs {
+        let y = r.y + u16::try_from(e * h / n).unwrap_or(0);
+        if y < r.bottom() {
+            b[(r.x, y)].set_char('▪').set_fg(RD());
         }
     }
 }
@@ -1206,6 +2004,7 @@ mod tests {
             .unwrap()
             .set_modified(t)
             .unwrap();
+        c.ls = false;
         c.pt = Instant::now() - POLL;
         c.tick();
         assert_eq!(c.tabs[0].l.len(), 2);
@@ -1240,5 +2039,106 @@ mod tests {
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs.len(), 1);
         assert!(c.tabs[0].path.ends_with("src/engine.rs"));
+    }
+
+    #[test]
+    fn completes_the_word_before_the_cursor() {
+        let s = crate::scratch::Scratch::new("code-comp");
+        let p = s.join("c.rs");
+        std::fs::write(&p, "fn main() { v.pu }\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.open(&p);
+        c.tabs[0].goto((0, 16));
+        let it = |l: &str| Item {
+            label: l.into(),
+            detail: String::new(),
+            text: l.into(),
+            filter: l.into(),
+            sort: String::new(),
+        };
+        let tp = c.tabs[0].path.clone();
+        c.got_items(
+            &tp,
+            (0, 16),
+            vec![it("len"), it("push"), it("push_str"), it("pop")],
+        );
+        let shown: Vec<&str> = c
+            .comp
+            .as_ref()
+            .unwrap()
+            .shown
+            .iter()
+            .map(|&i| c.comp.as_ref().unwrap().items[i].label.as_str())
+            .collect();
+        assert_eq!(shown, ["push", "push_str"]);
+        press(&mut c, K::Down, M::NONE);
+        press(&mut c, K::Tab, M::NONE);
+        assert_eq!(c.tabs[0].l[0], "fn main() { v.push_str }");
+        assert!(c.comp.is_none());
+    }
+
+    #[test]
+    fn underlines_diagnostic_ranges() {
+        let d = |a, b, sev| Diag {
+            a,
+            b,
+            sev,
+            msg: String::new(),
+        };
+        let ds = [
+            d((0, 2), (0, 4), Sev::Warn),
+            d((0, 3), (1, 1), Sev::Error),
+            d((2, 9), (2, 9), Sev::Error),
+        ];
+        assert_eq!(
+            under(&ds, 0, 5),
+            [
+                None,
+                None,
+                Some(Sev::Warn),
+                Some(Sev::Error),
+                Some(Sev::Error)
+            ]
+        );
+        assert_eq!(under(&ds, 1, 3), [Some(Sev::Error), None, None]);
+        assert_eq!(under(&ds, 2, 3), [None, None, Some(Sev::Error)]);
+    }
+
+    #[test]
+    fn git_marks_follow_edits() {
+        let s = crate::scratch::Scratch::new("code-gm");
+        let p = s.join("g.txt");
+        std::fs::write(&p, "a\nb\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.open(&p);
+        c.heads
+            .insert(c.tabs[0].path.clone(), vec!["a".into(), "b".into()]);
+        assert_eq!(c.marks(&c.tabs[0]), [None, None]);
+        press(&mut c, K::End, M::NONE);
+        press(&mut c, K::Char('!'), M::NONE);
+        assert_eq!(c.marks(&c.tabs[0]), [Some(Mark::Mod), None]);
+    }
+
+    #[test]
+    fn searches_text_in_all_files() {
+        let s = crate::scratch::Scratch::new("code-grep");
+        std::fs::write(s.join("x.txt"), "one\nNeedle here\n").unwrap();
+        let hits = tree::hits("x.txt:2:  Needle here\nbroken line\n");
+        assert_eq!(
+            hits,
+            [Hit {
+                rel: "x.txt".into(),
+                line: 1,
+                text: "Needle here".into()
+            }]
+        );
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.prompt = Some(Prompt::Grep {
+            q: "needle".into(),
+            hits,
+            sel: 0,
+        });
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs[0].cur, (1, 0));
     }
 }

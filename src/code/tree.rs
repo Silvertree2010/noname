@@ -258,6 +258,84 @@ pub fn status(root: &Path) -> HashMap<PathBuf, Git> {
     m
 }
 
+/// Lines of `p` as committed in `HEAD`, or `None` when it is not tracked or not in a repository.
+pub fn head(p: &Path) -> Option<Vec<String>> {
+    let dir = p.parent()?;
+    let name = p.file_name()?.to_str()?;
+    let s = git(dir, &["show", &format!("HEAD:./{name}")])?;
+    Some(s.lines().map(str::to_string).collect())
+}
+
+/// Name of the checked out branch, or the short commit when the head is detached.
+pub fn branch(root: &Path) -> Option<String> {
+    let s = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let s = s.trim();
+    if s != "HEAD" {
+        return Some(s.to_string());
+    }
+    git(root, &["rev-parse", "--short", "HEAD"]).map(|x| x.trim().to_string())
+}
+
+/// One line found by the project search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// Path relative to the root.
+    pub rel: String,
+    /// Line number, from 0.
+    pub line: usize,
+    /// The line, trimmed.
+    pub text: String,
+}
+
+/// Most lines the project search returns.
+const MAXH: usize = 300;
+
+/// Lines under `root` that contain `q`, ignoring case, using ripgrep or `git grep`.
+pub fn grep(root: &Path, q: &str) -> Vec<Hit> {
+    let out = if crate::sys::which("rg").is_some() {
+        let mut c = Command::new("rg");
+        c.current_dir(root).args([
+            "--line-number",
+            "--no-heading",
+            "--color=never",
+            "--fixed-strings",
+            "--ignore-case",
+            "--max-columns=300",
+            "--max-count=20",
+            "--",
+            q,
+        ]);
+        crate::sys::guard(&mut c)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        git(
+            root,
+            &["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q],
+        )
+    };
+    out.map_or_else(Vec::new, |o| hits(&o))
+}
+
+/// Parses `path:line:text` lines from ripgrep or `git grep`.
+pub fn hits(out: &str) -> Vec<Hit> {
+    out.lines()
+        .filter_map(|l| {
+            let (rel, rest) = l.split_once(':')?;
+            let (n, text) = rest.split_once(':')?;
+            Some(Hit {
+                rel: rel.replace('\\', "/"),
+                line: n.parse::<usize>().ok()?.saturating_sub(1),
+                text: text.trim().to_string(),
+            })
+        })
+        .take(MAXH)
+        .collect()
+}
+
 /// Scores how well `q` matches path `p` for quick open: `None` when the letters of `q` do not appear in order, otherwise higher is better.
 pub fn score(p: &str, q: &str) -> Option<i64> {
     if q.is_empty() {

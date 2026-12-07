@@ -51,6 +51,8 @@ pub struct Buf {
     pub lang: Lang,
     /// Whether the file could not be decoded as UTF-8 and is shown read-only.
     pub ro: bool,
+    /// Grows with every change to the text, so views can tell when to recompute what they derive from it.
+    pub rev: u64,
     tabs: bool,
     crlf: bool,
     eol: bool,
@@ -134,6 +136,7 @@ impl Buf {
             chg: None,
             lang: Lang::of(path),
             ro: false,
+            rev: 0,
             tabs: false,
             crlf: false,
             eol: true,
@@ -218,6 +221,7 @@ impl Buf {
         };
         let old = std::mem::take(&mut self.l);
         self.fill(&raw);
+        self.rev += 1;
         self.mtime = mtime(&self.path);
         self.chg = changed(&old, &self.l);
         self.dirty = false;
@@ -291,6 +295,7 @@ impl Buf {
         parts[0] = head + &parts[0];
         parts[last].push_str(&tail);
         self.l.splice(a.0..=b.0, parts);
+        self.rev += 1;
         Buf::end_of(a, ins)
     }
 

@@ -5897,7 +5897,7 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
         }
         "todo" => a.stodo = true,
         "settings" => a.ns = Some(3),
-        "code" | "code-sel" | "code-find" | "code-open" | "code-help" => {
+        "code" | "code-sel" | "code-find" | "code-open" | "code-help" | "code-lsp" => {
             a.code_open();
             let k = |a: &mut App, c: KeyCode, m: Km| {
                 a.code_key(KeyEvent::new(c, m));
@@ -5933,6 +5933,11 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
                     }
                 }
                 "code-help" => k(a, KeyCode::F(1), Km::NONE),
+                "code-lsp" => {
+                    if let Some(c) = a.code.as_mut() {
+                        c.demo();
+                    }
+                }
                 _ => {}
             }
         }
@@ -6026,6 +6031,9 @@ fn css(c: &ratatui::buffer::Cell) -> String {
     }
     if m.contains(Modifier::UNDERLINED) {
         s += "text-decoration:underline;";
+        if let Some(h) = hex(c.underline_color) {
+            s += &format!("text-decoration-color:{h};");
+        }
     }
     if m.contains(Modifier::CROSSED_OUT) {
         s += "text-decoration:line-through;";

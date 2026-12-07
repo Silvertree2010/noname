@@ -100,6 +100,8 @@ Every Claude Code command and skill works as usual, except Claude Code's own `/v
 
 `ctrl+e` (or `/code`) puts a code editor over the chat: a file tree, tabs, syntax highlighting, find, go to line, undo and the usual shortcuts. The chat keeps running behind it, and `ctrl+e` brings it back. When the agent changes an open file, the view reloads it and marks the changed lines; if you have unsaved edits it asks first. Select some code and press `ctrl+l` to send it to the chat. `f1` lists every key. `noname code [path]` opens the editor on its own.
 
+The gutter shows git changes against `HEAD`, and the status line shows the branch. When a language server is installed (rust-analyzer, clangd, gopls, pyright, typescript-language-server and a few others), errors and warnings are underlined, completions pop up while you type (`ctrl+space` asks for them), `f12` jumps to a definition and `ctrl+o` jumps back, and `f8` goes to the next problem. `ctrl+t` searches text in all files (ripgrep, or `git grep` without it).
+
 ### Extras
 
 - `/voice whisper|parakeet`: local dictation, model downloaded once (Linux only for now). Build with `--no-default-features` to leave it out.
