@@ -1718,6 +1718,7 @@ impl App {
             (cwd, None)
         };
         let mut c = code::Code::new(&root, /* solo = */ true);
+        c.restore();
         if let Some(f) = file {
             c.open(&f);
         }
@@ -1733,7 +1734,9 @@ impl App {
     pub fn code_open(&mut self) {
         if self.code.is_none() {
             let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            self.code = Some(code::Code::new(&root, self.solo));
+            let mut c = code::Code::new(&root, self.solo);
+            c.restore();
+            self.code = Some(c);
         }
         self.cv = true;
     }
@@ -5897,8 +5900,10 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
         }
         "todo" => a.stodo = true,
         "settings" => a.ns = Some(3),
-        "code" | "code-sel" | "code-find" | "code-open" | "code-help" | "code-lsp" => {
-            a.code_open();
+        "code" | "code-sel" | "code-find" | "code-open" | "code-help" | "code-lsp" | "code-vim" => {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            a.code = Some(code::Code::new(&root, /* solo = */ false));
+            a.cv = true;
             let k = |a: &mut App, c: KeyCode, m: Km| {
                 a.code_key(KeyEvent::new(c, m));
             };
@@ -5933,6 +5938,12 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
                     }
                 }
                 "code-help" => k(a, KeyCode::F(1), Km::NONE),
+                "code-vim" => {
+                    k(a, KeyCode::F(2), Km::NONE);
+                    k(a, KeyCode::Char('V'), Km::NONE);
+                    k(a, KeyCode::Char('j'), Km::NONE);
+                    k(a, KeyCode::Char('j'), Km::NONE);
+                }
                 "code-lsp" => {
                     if let Some(c) = a.code.as_mut() {
                         c.demo();

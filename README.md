@@ -104,6 +104,8 @@ The gutter shows git changes against `HEAD`, and the status line shows the branc
 
 Language servers can run a project's code (rust-analyzer runs build scripts and follows the project's toolchain and cargo config, pyright and pylsp run its Python, typescript-language-server loads its tsserver), so they only start once you trust the folder with `ctrl+k`. Trusted folders are kept in `trusted` in the config folder. clangd only reads files and starts everywhere.
 
+`f2` switches to vim keys: normal, insert and visual modes (`v`, `V`), motions with counts (`hjkl w b e 0 ^ $ gg G f t`), operators (`d c y > <` with a motion or doubled), `x r J p P u ctrl+r`, `/` with `n N`, and `:w :q :wq :q! :qa :e!` or `:<line>`. Open tabs, cursors, open folders and the vim setting are saved per folder and come back the next time.
+
 ### Extras
 
 - `/voice whisper|parakeet`: local dictation, model downloaded once (Linux only for now). Build with `--no-default-features` to leave it out.

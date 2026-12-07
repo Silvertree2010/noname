@@ -117,6 +117,22 @@ impl Tree {
         }
     }
 
+    /// Folders that are open, for saving the view.
+    pub fn opened(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.open.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Opens the folders `v` that still exist, as saved with [`Tree::opened`].
+    pub fn set_opened(&mut self, v: impl IntoIterator<Item = PathBuf>) {
+        self.open = v
+            .into_iter()
+            .filter(|p| p.is_dir() && p.starts_with(&self.root))
+            .collect();
+        self.build();
+    }
+
     /// Opens every folder on the way to `p` and selects it.
     pub fn reveal(&mut self, p: &Path) {
         let mut d = p.parent();

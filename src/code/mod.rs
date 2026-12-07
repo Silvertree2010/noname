@@ -6,6 +6,7 @@ pub mod diff;
 pub mod hl;
 pub mod lsp;
 pub mod tree;
+pub mod vim;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,6 +64,7 @@ enum Prompt {
     },
     Find(String),
     Goto(String),
+    Cmd(String),
     Grep {
         q: String,
         hits: Vec<Hit>,
@@ -114,6 +116,10 @@ pub struct Code {
     jumps: Vec<(PathBuf, Pos)>,
     tsel: Option<usize>,
     trust: bool,
+    vim: Option<vim::Vim>,
+    keep: bool,
+    last: String,
+    sf: String,
     gt: Option<Instant>,
     pt: Instant,
     last_q: String,
@@ -180,6 +186,10 @@ impl Code {
             jumps: Vec::new(),
             tsel: None,
             trust: lsp::trusted(&root),
+            vim: None,
+            keep: false,
+            last: String::new(),
+            sf: state_file(),
             gt: None,
             pt: Instant::now(),
             last_q: String::new(),
@@ -319,6 +329,114 @@ impl Code {
         }
         if let Some(m) = said {
             self.say(m);
+        }
+        if self.keep {
+            self.persist();
+        }
+    }
+
+    /// Loads the tabs, cursors and open folders saved for this folder and whether vim keys were on,
+    /// and keeps saving them from now on.
+    pub fn restore(&mut self) {
+        self.keep = true;
+        let all = match std::fs::read_to_string(&self.sf) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.say(format!("saved tabs not loaded: {e}"));
+                return;
+            }
+        };
+        let all: serde_json::Value = match serde_json::from_str(&all) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("saved tabs not loaded: {e}"));
+                return;
+            }
+        };
+        if all["vim"].as_bool() == Some(true) {
+            self.vim = Some(vim::Vim::new());
+        }
+        let v = &all["roots"][self.tree.root.to_string_lossy().as_ref()];
+        let num = |x: &serde_json::Value| {
+            x.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+        };
+        if let Some(open) = v["open"].as_array() {
+            self.tree
+                .set_opened(open.iter().filter_map(|p| p.as_str()).map(PathBuf::from));
+        }
+        for t in v["tabs"].as_array().into_iter().flatten() {
+            let Some(p) = t["path"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            if !p.is_file() || self.tabs.iter().any(|b| b.path == p) {
+                continue;
+            }
+            if let Ok(mut b) = Buf::open(&p) {
+                b.goto((num(&t["y"]), num(&t["x"])));
+                b.top = num(&t["top"]).min(b.l.len().saturating_sub(1));
+                self.tabs.push(b);
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.act = num(&v["act"]).min(self.tabs.len() - 1);
+            self.focus = Focus::Edit;
+            self.side = v["side"].as_bool().unwrap_or(true);
+            let p = self.tabs[self.act].path.clone();
+            self.tree.reveal(&p);
+        }
+        self.last = self.snapshot().to_string();
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let tabs: Vec<serde_json::Value> = self
+            .tabs
+            .iter()
+            .map(|b| serde_json::json!({"path": b.path, "y": b.cur.0, "x": b.cur.1, "top": b.top}))
+            .collect();
+        serde_json::json!({
+            "vim": self.vim.is_some(),
+            "view": {"tabs": tabs, "act": self.act, "side": self.side, "open": self.tree.opened()},
+        })
+    }
+
+    fn persist(&mut self) {
+        let snap = self.snapshot();
+        let s = snap.to_string();
+        if s == self.last {
+            return;
+        }
+        self.last = s;
+        let f = self.sf.clone();
+        let old = match std::fs::read_to_string(&f) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.say(format!("tabs not saved: {e}"));
+                return;
+            }
+        };
+        let mut all: serde_json::Value = serde_json::from_str(&old)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        all["vim"] = snap["vim"].clone();
+        if !all["roots"].is_object() {
+            all["roots"] = serde_json::json!({});
+        }
+        all["roots"][self.tree.root.to_string_lossy().as_ref()] = snap["view"].clone();
+        let tmp = format!("{f}.tmp");
+        let dir = Path::new(&f)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let res = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&tmp, all.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &f));
+        if let Err(e) = res {
+            self.say(format!("tabs not saved: {e}"));
         }
     }
 
@@ -737,6 +855,7 @@ impl Code {
                 Prompt::Open { q, .. }
                 | Prompt::Find(q)
                 | Prompt::Goto(q)
+                | Prompt::Cmd(q)
                 | Prompt::Grep { q, .. } => q.push_str(one),
             }
             self.requery();
@@ -791,12 +910,39 @@ impl Code {
             self.help = false;
             return Out::Stay;
         }
+        if matches!(self.prompt, Some(Prompt::Cmd(_))) && k.code == K::Enter {
+            let Some(Prompt::Cmd(q)) = self.prompt.take() else {
+                return Out::Stay;
+            };
+            return self.ex(q.trim());
+        }
         if self.prompt.is_some() {
             self.pkey(k);
             return Out::Stay;
         }
         if self.focus == Focus::Edit && self.ckey(&k) {
             return Out::Stay;
+        }
+        if k.code == K::F(2) {
+            self.vim = if self.vim.is_some() {
+                None
+            } else {
+                Some(vim::Vim::new())
+            };
+            if let Some(b) = self.cur() {
+                b.vline = false;
+            }
+            self.say(if self.vim.is_some() {
+                "vim keys on  ·  f2 turns them off"
+            } else {
+                "vim keys off"
+            });
+            return Out::Stay;
+        }
+        if self.focus == Focus::Edit
+            && let Some(o) = self.vkey(&k)
+        {
+            return o;
         }
         match k.code {
             K::F(1) => self.help = true,
@@ -865,6 +1011,82 @@ impl Code {
                 Focus::Tree => self.tkey(k),
                 Focus::Edit => self.ekey(k, ct, sh, al),
             },
+        }
+        Out::Stay
+    }
+
+    fn vkey(&mut self, k: &Ke) -> Option<Out> {
+        let h = self.view.0;
+        let v = self.vim.as_mut()?;
+        let b = self.tabs.get_mut(self.act)?;
+        match v.key(b, k, h) {
+            vim::Act::Pass => return None,
+            vim::Act::Done => {}
+            vim::Act::Find => self.prompt = Some(Prompt::Find(String::new())),
+            vim::Act::Cmd => self.prompt = Some(Prompt::Cmd(String::new())),
+            vim::Act::Again(fwd) => {
+                let q = self.last_q.clone();
+                let found = !q.is_empty() && b.find(&q, fwd);
+                b.anc = None;
+                if !found {
+                    self.msg = Some((format!("not found: {q}"), Instant::now()));
+                }
+            }
+            vim::Act::Yank(t) => {
+                crate::copy(&t);
+                self.clip = t;
+            }
+            vim::Act::Paste(after) => {
+                let t = self.clip.clone();
+                vim::paste(b, &t, after);
+            }
+        }
+        self.comp = None;
+        self.follow();
+        Some(Out::Stay)
+    }
+
+    fn ex(&mut self, q: &str) -> Out {
+        if let Ok(n) = q.parse::<usize>() {
+            if let Some(b) = self.cur() {
+                b.goto((n.saturating_sub(1), 0));
+            }
+            self.center();
+            return Out::Stay;
+        }
+        let dirty = self.tabs.get(self.act).is_some_and(|b| b.dirty);
+        let last = |c: &Code| {
+            if c.tabs.is_empty() {
+                if c.solo { Out::Quit } else { Out::Close }
+            } else {
+                Out::Stay
+            }
+        };
+        match q {
+            "w" => self.save(),
+            "wq" | "x" => {
+                self.save();
+                if self.tabs.get(self.act).is_some_and(|b| !b.dirty) {
+                    self.confirm = Some("close");
+                    self.close_tab();
+                    return last(self);
+                }
+            }
+            "q" if dirty => self.say("unsaved changes  ·  :w saves, :q! drops them"),
+            "q" | "q!" => {
+                self.confirm = Some("close");
+                self.close_tab();
+                return last(self);
+            }
+            "qa" if self.dirty() => self.say("unsaved changes  ·  :qa! drops them"),
+            "qa" | "qa!" => return if self.solo { Out::Quit } else { Out::Close },
+            "e!" => {
+                if let Some(b) = self.cur() {
+                    b.reload();
+                }
+            }
+            "" => {}
+            _ => self.say(format!("unknown command: {q}")),
         }
         Out::Stay
     }
@@ -979,9 +1201,11 @@ impl Code {
             return;
         };
         let q = match p {
-            Prompt::Open { q, .. } | Prompt::Find(q) | Prompt::Goto(q) | Prompt::Grep { q, .. } => {
-                q
-            }
+            Prompt::Open { q, .. }
+            | Prompt::Find(q)
+            | Prompt::Goto(q)
+            | Prompt::Cmd(q)
+            | Prompt::Grep { q, .. } => q,
         };
         match k.code {
             K::Esc => {
@@ -1023,7 +1247,13 @@ impl Code {
                             self.say(format!("not found: {q}"));
                         }
                         self.last_q = q.clone();
-                        self.prompt = Some(Prompt::Find(q));
+                        if self.vim.is_some() {
+                            if let Some(b) = self.cur() {
+                                b.anc = None;
+                            }
+                        } else {
+                            self.prompt = Some(Prompt::Find(q));
+                        }
                         self.follow();
                     }
                     Some(Prompt::Grep { q, hits, sel }) => {
@@ -1053,7 +1283,7 @@ impl Code {
                             self.follow();
                         }
                     }
-                    None => {}
+                    Some(Prompt::Cmd(_)) | None => {}
                 }
                 return;
             }
@@ -1769,6 +1999,7 @@ impl Code {
                 Prompt::Open { q, .. } => ("open", q, "↑↓ pick  ·  enter open  ·  esc"),
                 Prompt::Find(q) => ("find", q, "enter next  ·  shift+enter back  ·  esc"),
                 Prompt::Goto(q) => ("line", q, "enter go  ·  esc"),
+                Prompt::Cmd(q) => (":", q, "w  q  wq  q!  qa  e!  <line>  ·  esc"),
                 Prompt::Grep { q, .. } => ("search", q, "↑↓ pick  ·  enter open  ·  esc"),
             };
             let (x, _) = b.set_stringn(
@@ -1790,6 +2021,26 @@ impl Code {
         }
         let mut left = String::new();
         let mut warn = false;
+        let mut x0 = r.x + 1;
+        if let Some(v) = &self.vim
+            && self.focus == Focus::Edit
+            && !self.tabs.is_empty()
+        {
+            let (t, c) = match v.mode {
+                vim::Mode::Normal => (" NORMAL ", LI()),
+                vim::Mode::Insert => (" INSERT ", GR()),
+                vim::Mode::Visual => (" VISUAL ", PE()),
+                vim::Mode::Line => (" V-LINE ", PE()),
+            };
+            let (x, _) = b.set_stringn(
+                r.x,
+                r.y,
+                t,
+                w,
+                Style::new().fg(BASE()).bg(c).add_modifier(Modifier::BOLD),
+            );
+            x0 = x + 1;
+        }
         if let Some(bf) = self.tabs.get(self.act) {
             left.push_str(&self.rel(&bf.path));
             if bf.dirty {
@@ -1872,10 +2123,10 @@ impl Code {
         let rt = join(&right);
         let rw = rt.chars().count();
         b.set_stringn(
-            r.x + 1,
+            x0,
             r.y,
             &left,
-            w.saturating_sub(rw + 4),
+            w.saturating_sub(rw + 4 + usize::from(x0 - r.x)),
             st(match (warn, sev) {
                 (true, _) | (_, Some(Sev::Error)) => RD(),
                 (_, Some(Sev::Warn)) => L2(),
@@ -1900,6 +2151,7 @@ impl Code {
             ("ctrl+space", "complete (also while typing)"),
             ("f12 / ctrl+o", "go to definition / jump back"),
             ("f8", "next problem"),
+            ("f2", "vim keys on / off (:w :q, / n N, v V)"),
             ("ctrl+k", "trust the folder so language servers may start"),
             ("ctrl+z / ctrl+y", "undo / redo"),
             (
@@ -1939,6 +2191,11 @@ impl Code {
             );
         }
     }
+}
+
+/// File that keeps the open tabs of each folder and whether vim keys are on.
+fn state_file() -> String {
+    crate::sys::cfgfile("code.json")
 }
 
 /// Severity of the diagnostic under each of the `n` characters of line `k`, worst first.
@@ -2171,5 +2428,52 @@ mod tests {
         });
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs[0].cur, (1, 0));
+    }
+
+    #[test]
+    fn vim_keys_edit_and_save() {
+        let s = crate::scratch::Scratch::new("code-vim");
+        let p = s.join("v.txt");
+        std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        c.open(&p);
+        press(&mut c, K::F(2), M::NONE);
+        for ch in "jdd".chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        assert_eq!(c.clip, "two\n");
+        press(&mut c, K::Char('p'), M::NONE);
+        assert_eq!(c.tabs[0].l, ["one", "three", "two"]);
+        for ch in ":wq".chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        assert_eq!(press(&mut c, K::Enter, M::NONE), Out::Quit);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
+    }
+
+    #[test]
+    fn tabs_survive_a_restart() {
+        let s = crate::scratch::Scratch::new("code-keep");
+        std::fs::create_dir_all(s.join("src")).unwrap();
+        std::fs::write(s.join("src/a.rs"), "a\nb\nc\n").unwrap();
+        std::fs::write(s.join("b.rs"), "x\n").unwrap();
+        let sf = s.join("state.json").to_string_lossy().into_owned();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.sf = sf.clone();
+        c.restore();
+        c.open(&s.join("src/a.rs"));
+        c.open(&s.join("b.rs"));
+        c.act = 0;
+        c.tabs[0].goto((2, 1));
+        press(&mut c, K::F(2), M::NONE);
+        c.persist();
+        let mut d = Code::new(s.path(), /* solo = */ false);
+        d.sf = sf;
+        d.restore();
+        assert_eq!(d.tabs.len(), 2);
+        assert_eq!(d.act, 0);
+        assert_eq!(d.tabs[0].cur, (2, 1));
+        assert!(d.vim.is_some());
+        assert!(d.tree.rows.iter().any(|r| r.path.ends_with("src/a.rs")));
     }
 }

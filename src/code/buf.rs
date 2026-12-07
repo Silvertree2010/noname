@@ -53,6 +53,8 @@ pub struct Buf {
     pub ro: bool,
     /// Grows with every change to the text, so views can tell when to recompute what they derive from it.
     pub rev: u64,
+    /// Whether the selection covers whole lines (vim's `V`).
+    pub vline: bool,
     tabs: bool,
     crlf: bool,
     eol: bool,
@@ -137,6 +139,7 @@ impl Buf {
             lang: Lang::of(path),
             ro: false,
             rev: 0,
+            vline: false,
             tabs: false,
             crlf: false,
             eol: true,
@@ -252,6 +255,16 @@ impl Buf {
     /// The selection as an ordered (start, end) pair, if it is not empty.
     pub fn sel(&self) -> Option<(Pos, Pos)> {
         let a = self.anc?;
+        if self.vline {
+            let (t, b) = (a.0.min(self.cur.0), a.0.max(self.cur.0));
+            return Some(if b + 1 < self.l.len() {
+                ((t, 0), (b + 1, 0))
+            } else if t > 0 {
+                ((t - 1, self.len(t - 1)), (b, self.len(b)))
+            } else {
+                ((0, 0), (b, self.len(b)))
+            });
+        }
         (a != self.cur).then(|| {
             if a < self.cur {
                 (a, self.cur)
