@@ -1140,6 +1140,151 @@ pub fn opacity_scope() -> &'static str {
     }
 }
 
+#[cfg(windows)]
+static TITLE: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// Remembers the console title. Windows consoles have no title stack, so the shell's title
+/// is put back by hand on exit (`title_back`).
+pub fn title_keep() {
+    #[cfg(windows)]
+    {
+        let mut b = vec![0u16; 1024];
+        // SAFETY: the buffer is valid for `b.len()` UTF-16 units and outlives the call.
+        let n = unsafe {
+            windows_sys::Win32::System::Console::GetConsoleTitleW(b.as_mut_ptr(), b.len() as u32)
+        };
+        if n > 0 {
+            b.truncate(n as usize);
+            b.push(0);
+            if let Ok(mut t) = TITLE.lock() {
+                *t = b;
+            }
+        }
+    }
+}
+
+/// Sets the console title saved by `title_keep` again.
+pub fn title_back() {
+    #[cfg(windows)]
+    if let Ok(t) = TITLE.lock()
+        && !t.is_empty()
+    {
+        // SAFETY: `t` is a NUL-terminated UTF-16 string held by the lock for the whole call.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(t.as_ptr()) };
+    }
+}
+
+/// How many colours the terminal can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depth {
+    /// 24-bit colour.
+    True,
+    /// The xterm 256 colour palette.
+    C256,
+    /// The 16 ANSI colours only.
+    C16,
+}
+
+/// Colour depth of the terminal: `NONAME_COLOR` (truecolor, 256, 16) wins, then what the terminal tells about itself.
+pub fn depth() -> Depth {
+    static D: std::sync::OnceLock<Depth> = std::sync::OnceLock::new();
+    *D.get_or_init(|| depth_of(&|k| std::env::var(k).ok().filter(|v| !v.is_empty())))
+}
+
+/// `depth` for the environment `e`.
+pub fn depth_of(e: &dyn Fn(&str) -> Option<String>) -> Depth {
+    match e("NONAME_COLOR").map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("truecolor" | "24bit" | "true") => return Depth::True,
+        Some("256") => return Depth::C256,
+        Some("16" | "8") => return Depth::C16,
+        _ => {}
+    }
+    if e("COLORTERM")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
+    {
+        return Depth::True;
+    }
+    let term = e("TERM").unwrap_or_default();
+    if term.contains("direct") || term.contains("truecolor") {
+        return Depth::True;
+    }
+    let tp = e("TERM_PROGRAM").unwrap_or_default();
+    if [
+        "WT_SESSION",
+        "KITTY_WINDOW_ID",
+        "ALACRITTY_WINDOW_ID",
+        "WEZTERM_EXECUTABLE",
+        "KONSOLE_VERSION",
+        "GHOSTTY_RESOURCES_DIR",
+    ]
+    .iter()
+    .any(|k| e(k).is_some())
+        || matches!(
+            tp.as_str(),
+            "iTerm.app"
+                | "WezTerm"
+                | "vscode"
+                | "ghostty"
+                | "Hyper"
+                | "Tabby"
+                | "rio"
+                | "WarpTerminal"
+        )
+        || e("VTE_VERSION")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 3600)
+    {
+        return Depth::True;
+    }
+    if matches!(
+        term.as_str(),
+        "linux" | "vt100" | "vt220" | "ansi" | "cons25"
+    ) {
+        return Depth::C16;
+    }
+    if cfg!(windows) && term.is_empty() {
+        return Depth::True;
+    }
+    Depth::C256
+}
+
+/// Whether the terminal font likely lacks symbols such as `❯` or `▰` (Linux console, the
+/// classic Windows console host). `NONAME_ASCII=1` or `0` overrides.
+pub fn plain() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| plain_of(&|k| std::env::var(k).ok().filter(|v| !v.is_empty())))
+}
+
+/// `plain` for the environment `e`.
+pub fn plain_of(e: &dyn Fn(&str) -> Option<String>) -> bool {
+    if let Some(v) = e("NONAME_ASCII") {
+        return v != "0";
+    }
+    let term = e("TERM").unwrap_or_default();
+    if matches!(
+        term.as_str(),
+        "linux" | "vt100" | "vt220" | "ansi" | "cons25"
+    ) {
+        return true;
+    }
+    cfg!(windows)
+        && term.is_empty()
+        && [
+            "WT_SESSION",
+            "TERM_PROGRAM",
+            "ConEmuPID",
+            "WEZTERM_EXECUTABLE",
+            "ALACRITTY_WINDOW_ID",
+        ]
+        .iter()
+        .all(|k| e(k).is_none())
+}
+
+/// Whether noname can change the window opacity of this terminal.
+pub fn opacity_ok() -> bool {
+    tm().is_some()
+}
+
 /// Sets the opacity of this terminal to `pct` percent and returns whether that worked. Where needed it saves the old setting first so it can be restored.
 pub fn opacity_apply(pct: u8) -> bool {
     let Some(t) = tm() else { return false };
@@ -1210,6 +1355,59 @@ pub fn opacity_back() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env(v: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let v: Vec<(String, String)> = v
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        move |k| v.iter().find(|(a, _)| a == k).map(|(_, b)| b.clone())
+    }
+
+    #[test]
+    fn colour_depth_from_environment() {
+        assert_eq!(
+            depth_of(&env(&[
+                ("COLORTERM", "truecolor"),
+                ("TERM", "xterm-256color")
+            ])),
+            Depth::True
+        );
+        assert_eq!(
+            depth_of(&env(&[
+                ("TERM", "xterm-256color"),
+                ("TERM_PROGRAM", "Apple_Terminal")
+            ])),
+            Depth::C256
+        );
+        assert_eq!(
+            depth_of(&env(&[("TERM", "screen"), ("TMUX", "/tmp/x")])),
+            Depth::C256
+        );
+        assert_eq!(depth_of(&env(&[("TERM", "linux")])), Depth::C16);
+        assert_eq!(depth_of(&env(&[("WT_SESSION", "1")])), Depth::True);
+        assert_eq!(
+            depth_of(&env(&[("TERM", "xterm-kitty"), ("KITTY_WINDOW_ID", "1")])),
+            Depth::True
+        );
+        assert_eq!(
+            depth_of(&env(&[("COLORTERM", "truecolor"), ("NONAME_COLOR", "16")])),
+            Depth::C16
+        );
+    }
+
+    #[test]
+    fn plain_symbols_only_for_basic_fonts() {
+        assert!(plain_of(&env(&[("TERM", "linux")])));
+        assert!(!plain_of(&env(&[("TERM", "xterm-256color")])));
+        assert!(plain_of(&env(&[
+            ("TERM", "xterm-256color"),
+            ("NONAME_ASCII", "1")
+        ])));
+        assert!(!plain_of(&env(&[("TERM", "linux"), ("NONAME_ASCII", "0")])));
+        assert_eq!(plain_of(&env(&[])), cfg!(windows));
+        assert!(!plain_of(&env(&[("WT_SESSION", "1")])));
+    }
 
     #[test]
     fn tilde_only_at_a_folder_boundary() {

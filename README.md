@@ -22,7 +22,7 @@
 
 ## About
 
-noname is a terminal UI (TUI) for [Claude Code](https://claude.com/claude-code), built in Rust with ratatui. It replaces the interface of Claude Code, not the engine. `claude` runs underneath, so your subscription, plugins, skills, MCP servers and hooks keep working. Made for kitty with a transparent background, works in any truecolor terminal and in Windows Terminal.
+noname is a terminal UI (TUI) for [Claude Code](https://claude.com/claude-code), built in Rust with ratatui. It replaces the interface of Claude Code, not the engine. `claude` runs underneath, so your subscription, plugins, skills, MCP servers and hooks keep working. Made for kitty with a transparent background, works in any terminal: true colour where the terminal has it, the 256 or 16 colour palette where not (Terminal.app, tmux, the Linux console), and plain stand-ins for symbols that basic fonts lack. Override with `NONAME_COLOR=truecolor|256|16` and `NONAME_ASCII=1|0`.
 
 - streaming text, thinking and tools, diffs that write themselves in
 - inline permissions and questions, rewind with `esc esc`, `/btw` side questions
@@ -68,7 +68,7 @@ Other flags go straight to `claude`.
 | key | | command | |
 |---|---|---|---|
 | `enter` | send | `/noname` | settings |
-| `shift+enter` | new line | `/theme` | color theme |
+| `shift+enter`, `ctrl+j`, `\` + `enter` | new line | `/theme` | color theme |
 | `esc` | stop | `/background` | animated background |
 | `esc esc` | rewind | `/default-permission` | starting mode |
 | `shift+tab` | cycle mode (manual, accept edits, plan, auto) | `/resume` | older sessions |

@@ -1702,7 +1702,14 @@ impl App {
                 "right-click paste",
                 if rclick() { "on" } else { "off" }.into(),
             ),
-            ("opacity", format!("{}%", opac())),
+            (
+                "opacity",
+                if sys::opacity_ok() || std::env::var("NONAME_MOCK").is_ok() {
+                    format!("{}%", opac())
+                } else {
+                    "set it in your terminal".into()
+                },
+            ),
             (
                 "free token count",
                 if free::enabled() {
@@ -1786,6 +1793,12 @@ impl App {
 
     /// One opacity step; `wrap` goes from 30% round to 100% (menu), without it the ends hold (alt + wheel).
     pub fn opacstep(&mut self, less: bool, wrap: bool) {
+        if !sys::opacity_ok() && std::env::var("NONAME_MOCK").is_err() {
+            if wrap {
+                self.toast("this terminal has no opacity control; set it in its own settings");
+            }
+            return;
+        }
         let n = OPAC.len();
         let cur = OPAC.iter().position(|x| *x == opac()).unwrap_or(0);
         let i = match (less, wrap) {
@@ -1954,7 +1967,7 @@ impl App {
             "context" => self.bs.push(B::Sys(format!("context  {:.0}% of 1M used  ·  system 8%  ·  tools 6%  ·  messages {:.0}%", self.ctx, self.ctx - 14.0))),
             "usage" => self.bs.push(B::Sys(format!("usage  5h {:.0}%  ·  7d {:.0}%  ·  opus 7d 2%", self.h5, self.d7))),
             "resume" => self.bs.push(B::Sys("resume  (mock) 12 older sessions in ~/projects/rusttok".into())),
-            "help" => self.bs.push(B::Sys("enter send  shift+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]".into())),
+            "help" => self.bs.push(B::Sys("enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]".into())),
             _ => self.bs.push(B::Sys(format!("unknown command  /{c}"))),
         }
     }
@@ -3278,6 +3291,13 @@ impl App {
                 }
             }
             KeyCode::Enter if k.modifiers.intersects(Km::SHIFT | Km::ALT) => self.ins('\n'),
+            KeyCode::Char('j') if ct => self.ins('\n'),
+            KeyCode::Enter if self.cur > 0 && self.inp[..self.bi()].ends_with('\\') => {
+                let i = self.bi() - 1;
+                self.inp.remove(i);
+                self.cur -= 1;
+                self.ins('\n')
+            }
             KeyCode::Enter => {
                 if self.ask.is_some() && self.inp.is_empty() {
                     if self.armed() {
@@ -4400,10 +4420,12 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         return dump(&mut v, &args[2..]);
     }
     sys::on_close(bye);
+    sys::title_keep();
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    MO.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = write!(out, "\x1b[22;0t");
     let _ = execute!(
         out,
@@ -4564,6 +4586,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                     let _ = std::fs::write(f, html(term.current_buffer_mut(), cp));
                 }
             }
+            fit(term.current_buffer_mut(), sys::depth());
             term.flush()?;
             match cp {
                 Some(c) => {
@@ -4584,6 +4607,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             a.dn = true;
         }
         pb = a.busy;
+        motion(a.bgw == Some("eye"))?;
         let tt = ttl(&a);
         if tt != lt {
             let _ = execute!(io::stdout(), ratatui::crossterm::terminal::SetTitle(&tt));
@@ -4632,6 +4656,9 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             };
             if let Event::Mouse(m) = &ev {
                 bg::mouse(m.column, m.row);
+                if m.kind == MouseEventKind::Moved {
+                    continue;
+                }
             }
             match ev {
                 Event::Resize(..) => rz = true,
@@ -5306,6 +5333,7 @@ fn editor(s: &str) -> Option<String> {
     let _ = enable_raw_mode();
     let mut out = io::stdout();
     let _ = execute!(out, EnterAlternateScreen, EnableMouseCapture);
+    MO.store(true, std::sync::atomic::Ordering::SeqCst);
     // push the title again too: restore() popped it, and pops it once more on exit
     let _ = write!(out, "\x1b[22;0t");
     let _ = execute!(
@@ -5483,6 +5511,24 @@ fn restore_logged() {
     }
 }
 
+/// Whether the terminal reports every mouse move (any-event tracking), not only clicks and drags.
+static MO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks for mouse moves only while something needs them (the eye background), so other
+/// terminals and ssh links are not flooded with motion reports.
+fn motion(on: bool) -> io::Result<()> {
+    if cfg!(windows) || MO.swap(on, std::sync::atomic::Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    let mut o = io::stdout();
+    if on {
+        write!(o, "\x1b[?1003h")?;
+    } else {
+        write!(o, "\x1b[?1003l\x1b[?1000h\x1b[?1002h")?;
+    }
+    o.flush()
+}
+
 /// Gives the terminal back. Runs once per take-over: a second call (end of the loop, then
 /// run(), a signal or a panic) does nothing, so the title and keyboard stacks of the
 /// shell around noname are not popped twice.
@@ -5501,6 +5547,7 @@ fn restore() -> io::Result<()> {
         DisableMouseCapture,
         ratatui::crossterm::cursor::Show
     )?;
+    sys::title_back();
     Ok(())
 }
 
@@ -5802,6 +5849,123 @@ pub fn nz(t: u64, i: u64) -> char {
     NZ[(hsh(t / 2, i) % NZ.len() as u64) as usize] as char
 }
 
+/// Brings every true colour in `b` down to what a terminal of depth `d` can show.
+pub fn fit(b: &mut Buffer, d: sys::Depth) {
+    let pl = sys::plain();
+    if d == sys::Depth::True && !pl {
+        return;
+    }
+    for c in b.content.iter_mut() {
+        c.fg = down(c.fg, d);
+        c.bg = down(c.bg, d);
+        if pl && let Some(r) = c.symbol().chars().next().and_then(ascii) {
+            c.set_char(r);
+        }
+    }
+}
+
+/// Plain stand-in for a symbol that basic terminal fonts lack, `None` when the symbol is safe.
+pub fn ascii(c: char) -> Option<char> {
+    Some(match c {
+        '❯' | '›' | '»' => '>',
+        '«' => '<',
+        '▰' => '#',
+        '▱' => '-',
+        '✓' => 'v',
+        '⚠' => '!',
+        '◯' => 'O',
+        '●' | '•' => '*',
+        '‿' => '_',
+        '▲' => '^',
+        '\u{2800}' => ' ',
+        '\u{2801}'..='\u{28ff}' => '.',
+        _ => return None,
+    })
+}
+
+fn down(c: Color, d: sys::Depth) -> Color {
+    match (c, d) {
+        (Color::Rgb(r, g, b), sys::Depth::C256) => Color::Indexed(x256(r, g, b)),
+        (Color::Rgb(r, g, b), _) => a16(r, g, b),
+        (Color::Indexed(i), sys::Depth::C16) if i >= 16 => {
+            let (r, g, b) = ix_rgb(i);
+            a16(r, g, b)
+        }
+        _ => c,
+    }
+}
+
+fn dist(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+    let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2) as u32;
+    let rm = (a.0 as u32 + b.0 as u32) / 2;
+    (512 + rm) * d(a.0, b.0) / 256 + 4 * d(a.1, b.1) + (767 - rm) * d(a.2, b.2) / 256
+}
+
+const LV: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+fn ix_rgb(i: u8) -> (u8, u8, u8) {
+    match i {
+        0..=15 => A16[i as usize].1,
+        16..=231 => {
+            let k = i - 16;
+            (
+                LV[(k / 36) as usize],
+                LV[(k / 6 % 6) as usize],
+                LV[(k % 6) as usize],
+            )
+        }
+        _ => {
+            let v = 8 + 10 * (i - 232);
+            (v, v, v)
+        }
+    }
+}
+
+/// Nearest entry of the xterm 256 colour palette (cube or grey ramp; the first 16 depend on the theme and are skipped).
+pub fn x256(r: u8, g: u8, b: u8) -> u8 {
+    let n = |v: u8| {
+        (0..6)
+            .min_by_key(|&j| (LV[j] as i32 - v as i32).abs())
+            .unwrap_or(0)
+    };
+    let (ri, gi, bi) = (n(r), n(g), n(b));
+    let cube = 16 + 36 * ri as u8 + 6 * gi as u8 + bi as u8;
+    let avg = (r as u32 + g as u32 + b as u32) / 3;
+    let gi = ((avg.saturating_sub(3)) / 10).min(23) as u8;
+    let grey = 232 + gi;
+    let p = (r, g, b);
+    if dist(p, ix_rgb(grey)) < dist(p, ix_rgb(cube)) {
+        grey
+    } else {
+        cube
+    }
+}
+
+const A16: [(Color, (u8, u8, u8)); 16] = [
+    (Color::Black, (0, 0, 0)),
+    (Color::Red, (205, 0, 0)),
+    (Color::Green, (0, 205, 0)),
+    (Color::Yellow, (205, 205, 0)),
+    (Color::Blue, (0, 0, 238)),
+    (Color::Magenta, (205, 0, 205)),
+    (Color::Cyan, (0, 205, 205)),
+    (Color::Gray, (229, 229, 229)),
+    (Color::DarkGray, (127, 127, 127)),
+    (Color::LightRed, (255, 0, 0)),
+    (Color::LightGreen, (0, 255, 0)),
+    (Color::LightYellow, (255, 255, 0)),
+    (Color::LightBlue, (92, 92, 255)),
+    (Color::LightMagenta, (255, 0, 255)),
+    (Color::LightCyan, (0, 255, 255)),
+    (Color::White, (255, 255, 255)),
+];
+
+fn a16(r: u8, g: u8, b: u8) -> Color {
+    A16.iter()
+        .min_by_key(|(_, c)| dist((r, g, b), *c))
+        .map_or(Color::Reset, |x| x.0)
+}
+
 fn rgb(c: Color) -> (f32, f32, f32) {
     match c {
         Color::Rgb(r, g, b) => (r as f32, g as f32, b as f32),
@@ -6002,6 +6166,39 @@ mod md_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn true_colours_map_to_the_256_palette() {
+        assert_eq!(x256(0, 0, 0), 16);
+        assert_eq!(x256(255, 255, 255), 231);
+        assert_eq!(x256(255, 0, 0), 196);
+        assert_eq!(x256(128, 128, 128), 244);
+        assert_eq!(x256(0x95, 0x87, 0xff), 105);
+        assert_eq!(a16(250, 10, 10), Color::LightRed);
+        assert_eq!(down(Color::Indexed(196), sys::Depth::C16), Color::LightRed);
+        assert_eq!(down(Color::Reset, sys::Depth::C256), Color::Reset);
+    }
+
+    #[test]
+    fn fit_leaves_true_colour_alone() {
+        let mut b = Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
+        b[(0, 0)].set_fg(Color::Rgb(1, 2, 3));
+        let c = b.clone();
+        if !sys::plain() {
+            fit(&mut b, sys::Depth::True);
+            assert_eq!(b, c);
+        }
+        fit(&mut b, sys::Depth::C256);
+        assert_eq!(b[(0, 0)].fg, Color::Indexed(16));
+    }
+
+    #[test]
+    fn missing_symbols_get_plain_stand_ins() {
+        assert_eq!(ascii('❯'), Some('>'));
+        assert_eq!(ascii('\u{28ff}'), Some('.'));
+        assert_eq!(ascii('a'), None);
+        assert_eq!(ascii('─'), None);
+    }
 
     #[test]
     fn setting_writes_keep_other_keys() {
