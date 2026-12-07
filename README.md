@@ -48,6 +48,12 @@ Docker (Claude Code is installed into the volume with Anthropic's installer on f
 docker run -it --rm -v noname-home:/root -v "$PWD":/work ghcr.io/noname-tools/noname
 ```
 
+### Release channels
+
+`0.4.0`, `0.5.0` and every other `0.MINOR.0` release is **stable**. Releases in between, like `0.3.21`, are **nightly** builds from `main`. The install scripts, Homebrew, Scoop, crates.io and the Docker `latest` tag ship stable releases only. Nightlies are GitHub pre-releases and the Docker `nightly` tag.
+
+noname updates itself. Pick the track in `/noname` → **updates**: `stable` (default), `nightly` or `off`. Details are in [CONTRIBUTING.md](CONTRIBUTING.md#releases-and-versions).
+
 ## Usage
 
 ```sh
@@ -113,6 +119,10 @@ red     = #ff6b5e
 pink    = #d08a8a
 base    = #0a0a0a
 ```
+
+## Contributing
+
+Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first; coding agents follow [AGENTS.md](AGENTS.md).
 
 ## License
 

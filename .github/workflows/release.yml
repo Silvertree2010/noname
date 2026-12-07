@@ -15,9 +15,31 @@ permissions:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   NONAME_CHANNEL: release
+  STABLE_OWNER: Silvertree2010
 
 jobs:
+  channel:
+    runs-on: ubuntu-latest
+    outputs:
+      stable: ${{ steps.c.outputs.stable }}
+    steps:
+      - id: c
+        name: stable or nightly
+        run: |
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.0$ ]]; then
+            if [ "$TRIGGER" != "$STABLE_OWNER" ] || [ "$GITHUB_ACTOR" != "$STABLE_OWNER" ]; then
+              echo "::error::$TAG is a stable release; only $STABLE_OWNER may publish stable releases"
+              exit 1
+            fi
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TRIGGER: ${{ github.triggering_actor }}
+
   build:
+    needs: channel
     strategy:
       fail-fast: false
       matrix:
@@ -74,8 +96,10 @@ jobs:
             *.rpm
 
   release:
-    needs: build
+    needs: [channel, build]
     runs-on: ubuntu-latest
+    env:
+      STABLE: ${{ needs.channel.outputs.stable }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,17 +120,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "noname $TAG" --generate-notes --verify-tag
+          if [ "$STABLE" = true ]; then kind=stable; else kind=nightly; fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "noname $TAG ($kind)" --generate-notes --verify-tag
           gh release upload "$TAG" dist/* install.sh install.ps1 --clobber
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$TAG" --draft=false --latest
+        run: |
+          if [ "$STABLE" = true ]; then
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          else
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          fi
       - name: update tap and bucket
         env:
           TAP_KEY: ${{ secrets.TAP_KEY }}
           BUCKET_KEY: ${{ secrets.BUCKET_KEY }}
-        if: env.TAP_KEY != '' && env.BUCKET_KEY != ''
+        if: env.STABLE == 'true' && env.TAP_KEY != '' && env.BUCKET_KEY != ''
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -125,7 +155,7 @@ jobs:
           rm -f ~/.ssh/tap ~/.ssh/bucket
 
   image:
-    needs: build
+    needs: [channel, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -161,10 +191,11 @@ jobs:
           push: true
           tags: |
             ghcr.io/noname-tools/noname:${{ steps.ctx.outputs.version }}
-            ghcr.io/noname-tools/noname:latest
+            ghcr.io/noname-tools/noname:${{ needs.channel.outputs.stable == 'true' && 'latest' || 'nightly' }}
 
   crates:
-    needs: release
+    needs: [channel, release]
+    if: needs.channel.outputs.stable == 'true'
     runs-on: ubuntu-latest
     env:
       HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}

@@ -1692,10 +1692,10 @@ impl App {
     pub fn nrows(&self) -> Vec<(&'static str, String)> {
         vec![
             (
-                "auto-update",
+                "updates",
                 match upd::managed() {
                     Some(m) => format!("via {m}"),
-                    None => if upd::enabled() { "on" } else { "off" }.into(),
+                    None => upd::track().name().into(),
                 },
             ),
             ("theme", pal::all()[pal::cur()].name.into()),
@@ -3127,11 +3127,10 @@ impl App {
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => match sel {
                     0 if upd::managed().is_some() => {}
                     0 => {
-                        let on = !upd::enabled();
-                        match upd::set_enabled(on) {
-                            Ok(()) => self
-                                .toast(format!("auto-update  {}", if on { "on" } else { "off" })),
-                            Err(e) => self.toast(format!("auto-update not saved: {e}")),
+                        let t = upd::track().next();
+                        match upd::set_track(t) {
+                            Ok(()) => self.toast(format!("updates  {}", t.name())),
+                            Err(e) => self.toast(format!("updates not saved: {e}")),
                         }
                     }
                     1 => {
