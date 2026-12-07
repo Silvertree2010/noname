@@ -195,7 +195,7 @@ impl Buf {
         if !force && self.disk_changed() {
             return Err(std::io::Error::other("changed on disk"));
         }
-        crate::sys::save(&self.path, self.text())?;
+        write_keep(&self.path, self.text().as_bytes())?;
         self.mtime = mtime(&self.path);
         self.dirty = false;
         self.stale = false;
@@ -589,6 +589,32 @@ impl Buf {
     }
 }
 
+/// Writes `b` to `p` through a fresh temp file next to it (created exclusively, so it never follows a planted link) and keeps the file's permissions, such as the executable bit.
+fn write_keep(p: &Path, b: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let perm = std::fs::metadata(p).map(|m| m.permissions());
+    let mut n = p.as_os_str().to_owned();
+    n.push(format!(".{}.noname-tmp", std::process::id()));
+    let t = PathBuf::from(n);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let r = o
+        .open(&t)
+        .and_then(|mut f| f.write_all(b).and_then(|()| f.sync_all()))
+        .and_then(|()| match perm {
+            Ok(pm) => std::fs::set_permissions(&t, pm),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&t, p));
+    if r.is_err() {
+        // lint-allow(drop-call-result): the write error in r is returned, a leftover temp file matters less
+        let _ = std::fs::remove_file(&t);
+    }
+    r
+}
+
 /// Lines of `new` that differ from `old`, as one half-open range after the common start and end are taken off.
 fn changed(old: &[String], new: &[String]) -> Option<(usize, usize)> {
     let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
@@ -684,6 +710,18 @@ mod tests {
         );
         assert_eq!(changed(&s(&["a", "b"]), &s(&["a", "b"])), None);
         assert_eq!(changed(&s(&["a", "b", "c"]), &s(&["a", "c"])), Some((1, 2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, mut b) = mk("#!/bin/sh\n");
+        std::fs::set_permissions(&b.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        b.insert("x");
+        b.save(/* force = */ true).unwrap();
+        let m = std::fs::metadata(&b.path).unwrap().permissions().mode();
+        assert_eq!(m & 0o777, 0o755);
     }
 
     #[test]

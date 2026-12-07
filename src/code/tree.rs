@@ -157,11 +157,17 @@ fn flat(root: &Path, open: &HashSet<PathBuf>) -> Vec<Row> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let o = crate::sys::guard(Command::new("git").arg("-C").arg(root).args(args))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let o = crate::sys::guard(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+            .args(args),
+    )
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .output()
+    .ok()?;
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -193,6 +199,9 @@ pub fn files(root: &Path) -> Vec<String> {
     let mut st = vec![root.to_path_buf()];
     while let Some(d) = st.pop() {
         for (p, dir) in list(&d) {
+            if p.is_symlink() {
+                continue;
+            }
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
