@@ -165,6 +165,52 @@ pub struct Lsp {
     /// Lines of each open file as last sent, to turn UTF-16 positions back into character indexes.
     lines: HashMap<PathBuf, Vec<String>>,
     err: std::sync::Arc<std::sync::Mutex<String>>,
+    opts: Value,
+}
+
+/// Settings that keep a server from running code of the project it reads, for folders that are not trusted:
+/// rust-analyzer would otherwise run build scripts, proc macros and `cargo check`.
+fn safe(cmd: &str) -> Value {
+    match cmd {
+        "rust-analyzer" => json!({
+            "cargo": {"buildScripts": {"enable": false}},
+            "procMacro": {"enable": false},
+            "checkOnSave": false
+        }),
+        _ => Value::Null,
+    }
+}
+
+/// Whether server `cmd` may run code from the project (build scripts, the project's own
+/// tsserver, `Package.swift`, go toolchains) even with safe settings, so it only starts in trusted folders.
+pub fn needs_trust(cmd: &str) -> bool {
+    !matches!(
+        cmd,
+        "rust-analyzer" | "clangd" | "pyright-langserver" | "basedpyright-langserver" | "pylsp"
+    )
+}
+
+fn trust_file() -> String {
+    crate::sys::cfgfile("trusted")
+}
+
+/// Whether the folder `root` was trusted with [`trust`].
+pub fn trusted(root: &Path) -> bool {
+    std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| Path::new(l) == root))
+}
+
+/// Remembers that language servers may run the code of the project at `root`.
+///
+/// # Errors
+///
+/// Fails when the list of trusted folders cannot be written.
+pub fn trust(root: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(crate::sys::cfgdir())?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trust_file())?;
+    writeln!(f, "{}", root.display())
 }
 
 fn frame(v: &Value) -> Vec<u8> {
@@ -211,12 +257,13 @@ fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
 }
 
 impl Lsp {
-    /// Starts the server `cmd` for the project at `root` and sends `initialize`.
+    /// Starts the server `cmd` for the project at `root` and sends `initialize`; outside `trusted`
+    /// folders it gets settings that keep it from running the project's code.
     ///
     /// # Errors
     ///
     /// Fails when the server cannot be started.
-    pub fn start(cmd: &[&str], root: &Path) -> std::io::Result<Lsp> {
+    pub fn start(cmd: &[&str], root: &Path, trusted: bool) -> std::io::Result<Lsp> {
         let mut c = Command::new(cmd[0]);
         c.args(&cmd[1..])
             .current_dir(root)
@@ -259,6 +306,7 @@ impl Lsp {
             ver: HashMap::new(),
             lines: HashMap::new(),
             err,
+            opts: if trusted { Value::Null } else { safe(cmd[0]) },
         };
         let caps = json!({
             "general": {"positionEncodings": ["utf-16"]},
@@ -277,6 +325,7 @@ impl Lsp {
                 "rootUri": uri(root),
                 "workspaceFolders": [{"uri": uri(root), "name": root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}],
                 "capabilities": caps,
+                "initializationOptions": l.opts,
             }),
             Req::Init,
         )?;
@@ -443,8 +492,16 @@ impl Lsp {
         let method = v["method"].as_str();
         if let (Some(m), Some(id)) = (method, v.get("id")) {
             let result = if m == "workspace/configuration" {
-                let n = v["params"]["items"].as_array().map_or(0, Vec::len);
-                Value::Array(vec![Value::Null; n])
+                let items = v["params"]["items"].as_array().cloned().unwrap_or_default();
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|it| match it["section"].as_str() {
+                            Some("rust-analyzer") => self.opts.clone(),
+                            _ => Value::Null,
+                        })
+                        .collect(),
+                )
             } else {
                 Value::Null
             };
@@ -594,6 +651,17 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_folders_get_safe_servers() {
+        assert!(!needs_trust("rust-analyzer"));
+        assert!(needs_trust("typescript-language-server"));
+        assert!(needs_trust("sourcekit-lsp"));
+        let o = safe("rust-analyzer");
+        assert_eq!(o["procMacro"]["enable"], false);
+        assert_eq!(o["cargo"]["buildScripts"]["enable"], false);
+        assert_eq!(o["checkOnSave"], false);
+    }
+
+    #[test]
     fn frames_messages() {
         let f = frame(&json!({"a": 1}));
         assert_eq!(f, b"Content-Length: 7\r\n\r\n{\"a\":1}");
@@ -619,11 +687,12 @@ mod tests {
             ver: HashMap::new(),
             lines: HashMap::new(),
             err: Default::default(),
+            opts: safe("rust-analyzer"),
         };
         l.lines
             .insert(PathBuf::from("/x.rs"), vec!["a😀bad".into()]);
         tx.send(
-            json!({"method": "workspace/configuration", "id": 5, "params": {"items": [{}, {}]}}),
+            json!({"method": "workspace/configuration", "id": 5, "params": {"items": [{"section": "rust-analyzer"}, {}]}}),
         )
         .unwrap();
         tx.send(json!({"method": "textDocument/publishDiagnostics", "params": {"uri": "file:///x.rs", "diagnostics": [

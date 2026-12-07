@@ -113,6 +113,7 @@ pub struct Code {
     comp: Option<Comp>,
     jumps: Vec<(PathBuf, Pos)>,
     tsel: Option<usize>,
+    trust: bool,
     gt: Option<Instant>,
     pt: Instant,
     last_q: String,
@@ -178,6 +179,7 @@ impl Code {
             comp: None,
             jumps: Vec::new(),
             tsel: None,
+            trust: lsp::trusted(&root),
             gt: None,
             pt: Instant::now(),
             last_q: String::new(),
@@ -345,7 +347,18 @@ impl Code {
                     self.nols.insert(lang);
                     continue;
                 };
-                match Lsp::start(&cmd, &self.tree.root) {
+                if !self.trust && lsp::needs_trust(cmd[0]) {
+                    self.nols.insert(lang);
+                    self.msg = Some((
+                        format!(
+                            "{} can run this project's code  ·  ctrl+k trusts the folder",
+                            cmd[0]
+                        ),
+                        Instant::now(),
+                    ));
+                    continue;
+                }
+                match Lsp::start(&cmd, &self.tree.root, self.trust) {
                     Ok(l) => {
                         self.servers.insert(lang, l);
                     }
@@ -553,6 +566,22 @@ impl Code {
         } else {
             self.comp = None;
         }
+    }
+
+    fn trust_root(&mut self) {
+        if self.trust {
+            self.say("this folder is trusted already");
+            return;
+        }
+        if let Err(e) = lsp::trust(&self.tree.root) {
+            self.say(format!("not trusted: {e}"));
+            return;
+        }
+        self.trust = true;
+        self.servers.clear();
+        self.nols.clear();
+        self.sent.clear();
+        self.say("folder trusted  ·  language servers restart with build scripts and checks");
     }
 
     fn center(&mut self) {
@@ -774,6 +803,7 @@ impl Code {
             K::F(8) => self.next_diag(),
             K::F(12) => self.definition(),
             K::Char('o') if ct => self.back(),
+            K::Char('k') if ct => self.trust_root(),
             K::Char(' ') if ct && self.focus == Focus::Edit => self.ask_items(),
             K::Char('t') if ct => {
                 self.prompt = Some(Prompt::Grep {
@@ -1870,6 +1900,7 @@ impl Code {
             ("ctrl+space", "complete (also while typing)"),
             ("f12 / ctrl+o", "go to definition / jump back"),
             ("f8", "next problem"),
+            ("ctrl+k", "trust the folder: full language servers"),
             ("ctrl+z / ctrl+y", "undo / redo"),
             (
                 "ctrl+c / x / v",
