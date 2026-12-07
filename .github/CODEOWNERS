@@ -1,0 +1,7 @@
+# Every pull request needs an approving review from one of the maintainers.
+*                       @Silvertree2010 @LudaLunizz
+
+# Release pipeline and package manager manifests: owner only.
+/.github/               @Silvertree2010
+/packaging/homebrew/    @Silvertree2010
+/packaging/scoop/       @Silvertree2010

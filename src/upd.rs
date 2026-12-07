@@ -63,28 +63,85 @@ pub fn managed() -> Option<&'static str> {
     }
 }
 
-/// Short version label: the version number for release builds, otherwise the first seven characters of the revision (`dev` if unknown), with `+` added for a dirty tree.
+/// Short version label: the version number and its track (`0.4.0 stable`, `0.3.21 nightly`) for release builds, otherwise the first seven characters of the revision (`dev` if unknown), with `+` added for a dirty tree.
 pub fn short() -> String {
     if CHANNEL != "source" {
-        return VERSION.to_string();
+        let k = if stable(VERSION) { "stable" } else { "nightly" };
+        return format!("{VERSION} {k}");
     }
     let r: String = REV.chars().take(7).collect();
     let r = if r.is_empty() { "dev".to_string() } else { r };
     if DIRTY { format!("{r}+") } else { r }
 }
 
-/// Whether automatic updates are on: `NONAME_NO_UPDATE` is not set and the `autoupdate` config file does not say `off`.
-pub fn enabled() -> bool {
-    std::env::var("NONAME_NO_UPDATE").is_err()
-        && std::fs::read_to_string(sys::cfgfile("autoupdate"))
-            .map(|s| s.trim() != "off")
-            // lint-allow(result-to-default): no config file yet, or an unreadable one, leaves updates on
-            .unwrap_or(true)
+/// Which releases the updater follows. Stable releases end in `.0` (`0.4.0`), every other release is a nightly (`0.3.21`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Track {
+    /// Only stable releases.
+    Stable,
+    /// Every release, stable and nightly.
+    Nightly,
+    /// No automatic updates.
+    Off,
 }
 
-/// Turns automatic updates on or off and saves the choice in the `autoupdate` config file.
-pub fn set_enabled(on: bool) -> std::io::Result<()> {
-    save_cfg("autoupdate", if on { "on" } else { "off" })
+impl Track {
+    /// Name shown in the settings and saved in the `autoupdate` config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Track::Stable => "stable",
+            Track::Nightly => "nightly",
+            Track::Off => "off",
+        }
+    }
+
+    /// The next choice in the settings: stable, nightly, off, then stable again.
+    pub fn next(self) -> Track {
+        match self {
+            Track::Stable => Track::Nightly,
+            Track::Nightly => Track::Off,
+            Track::Off => Track::Stable,
+        }
+    }
+
+    fn parse(s: &str) -> Track {
+        match s.trim() {
+            "off" => Track::Off,
+            "nightly" => Track::Nightly,
+            _ => Track::Stable,
+        }
+    }
+}
+
+/// The update track: `off` when `NONAME_NO_UPDATE` is set, otherwise the `autoupdate` config file, stable by default.
+pub fn track() -> Track {
+    if std::env::var("NONAME_NO_UPDATE").is_ok() {
+        return Track::Off;
+    }
+    std::fs::read_to_string(sys::cfgfile("autoupdate"))
+        .map(|s| Track::parse(&s))
+        // lint-allow(result-to-default): no config file yet, or an unreadable one, means the stable track
+        .unwrap_or(Track::Stable)
+}
+
+/// Whether automatic updates are on.
+pub fn enabled() -> bool {
+    track() != Track::Off
+}
+
+/// Saves the update track in the `autoupdate` config file.
+pub fn set_track(t: Track) -> std::io::Result<()> {
+    save_cfg("autoupdate", t.name())
+}
+
+/// Whether a version or tag names a stable release: exactly `MAJOR.MINOR.0` with an optional `v`, so `0.4.0` is stable and `0.3.21`, `0.4`, `0.4.00` and `0.4.0-rc1` are not.
+pub fn stable(v: &str) -> bool {
+    let p: Vec<&str> = v.strip_prefix('v').unwrap_or(v).split('.').collect();
+    p.len() == 3
+        && p[..2]
+            .iter()
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+        && p[2] == "0"
 }
 
 /// Saves `text` in the config file `name`, creating the config folder first.
@@ -229,7 +286,11 @@ fn run(force: bool) -> Up {
         return Up::Skip("noname was replaced on disk, restart to use it".into());
     }
     if CHANNEL == "release" {
-        return release();
+        let t = match track() {
+            Track::Off => Track::Stable,
+            t => t,
+        };
+        return release(t);
     }
     if DIRTY && !force {
         return Up::Skip("local build with uncommitted changes".into());
@@ -370,7 +431,7 @@ fn newer(a: &str, b: &str) -> bool {
     p(a) > p(b)
 }
 
-fn release() -> Up {
+fn release(t: Track) -> Up {
     let Some(curl) = sys::systool("curl") else {
         return Up::Skip("needs curl".into());
     };
@@ -379,8 +440,8 @@ fn release() -> Up {
     };
     // lint-allow(drop-call-result): a stamp that cannot be saved only means the next start checks again
     let _ = save_cfg("update-check", &now().to_string());
-    let api =
-        URL.replace("https://github.com/", "https://api.github.com/repos/") + "/releases/latest";
+    let api = URL.replace("https://github.com/", "https://api.github.com/repos/")
+        + "/releases?per_page=50";
     let j = out(Command::new(&curl).args([
         "-fsSL",
         "-H",
@@ -389,13 +450,12 @@ fn release() -> Up {
         "noname-updater",
         &api,
     ]));
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&j) else {
+    let Ok(serde_json::Value::Array(all)) = serde_json::from_str::<serde_json::Value>(&j) else {
         return Up::Fail("could not reach github".into());
     };
-    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
-    if tag.is_empty() {
-        return Up::Fail("no release found".into());
-    }
+    let Some((tag, v)) = pick(&all, t) else {
+        return Up::Skip(format!("no {} release yet", t.name()));
+    };
     if !newer(&tag, VERSION) {
         return Up::Current;
     }
@@ -433,6 +493,15 @@ fn release() -> Up {
     let r = fetch(&curl, &tar, &url, &want, &d, &name, tag);
     rm(&d);
     r
+}
+
+/// The newest published release on track `t` as (tag, release); drafts are skipped, and the stable track only takes releases that have a stable tag and are not marked as pre-release.
+fn pick(all: &[serde_json::Value], t: Track) -> Option<(String, &serde_json::Value)> {
+    all.iter()
+        .filter(|r| r["draft"] != true)
+        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r)))
+        .filter(|(g, r)| t != Track::Stable || (stable(g) && r["prerelease"] != true))
+        .reduce(|a, b| if newer(&b.0, &a.0) { b } else { a })
 }
 
 fn fetch(curl: &Path, tar: &Path, url: &str, want: &str, d: &Path, name: &str, tag: String) -> Up {
@@ -528,6 +597,42 @@ mod tests {
             .filter(|n| n.contains(".new."))
             .collect();
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn stable_releases_end_in_zero() {
+        assert!(stable("0.4.0"));
+        assert!(stable("v1.0.0"));
+        assert!(!stable("v0.5"));
+        assert!(!stable("v0.5.00"));
+        assert!(!stable("v.5.0"));
+        assert!(!stable("0.3.21"));
+        assert!(!stable("v0.3.10"));
+        assert!(!stable("0.4.0-rc1"));
+    }
+
+    #[test]
+    fn picks_the_newest_release_on_the_track() {
+        let all: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"tag_name":"v0.4.2","draft":false},{"tag_name":"v0.5.0","draft":true},
+                {"tag_name":"v0.4.0","draft":false},{"tag_name":"v0.3.9","draft":false},
+                {"tag_name":"v0.6.0","draft":false,"prerelease":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&all, Track::Stable).unwrap().0, "v0.4.0");
+        assert_eq!(pick(&all, Track::Nightly).unwrap().0, "v0.6.0");
+        assert!(pick(&all[3..4], Track::Stable).is_none());
+    }
+
+    #[test]
+    fn tracks_cycle_and_parse() {
+        assert_eq!(Track::Stable.next(), Track::Nightly);
+        assert_eq!(Track::Nightly.next(), Track::Off);
+        assert_eq!(Track::Off.next(), Track::Stable);
+        for t in [Track::Stable, Track::Nightly, Track::Off] {
+            assert_eq!(Track::parse(t.name()), t);
+        }
+        assert_eq!(Track::parse("on\n"), Track::Stable);
     }
 
     #[test]
