@@ -4672,7 +4672,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                 c.tick();
                 c.fit(sz.width, sz.height);
                 let mut f = term.get_frame();
-                c.draw(&mut f, &chat);
+                a.cp.set(c.draw(&mut f, &chat));
             }
         } else {
             let mut f = term.get_frame();
@@ -6116,7 +6116,7 @@ fn dump<T: V + Clone>(v0: &mut T, args: &[String]) -> io::Result<()> {
                 let chat = a.chat_state();
                 if let Some(c) = a.code.as_mut() {
                     c.fit(w, h);
-                    term.draw(|f| c.draw(f, &chat))
+                    term.draw(|f| a.cp.set(c.draw(f, &chat)))
                         .expect("the test backend cannot fail");
                 }
             } else {

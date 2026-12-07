@@ -747,8 +747,8 @@ impl Code {
         v[..=upto.min(b.l.len())].to_vec()
     }
 
-    /// Draws the view over the whole frame; `chat` is a short state of the chat behind it.
-    pub fn draw(&mut self, f: &mut Frame, chat: &str) {
+    /// Draws the view over the whole frame; `chat` is a short state of the chat behind it. Returns where the text cursor goes, if it is shown.
+    pub fn draw(&mut self, f: &mut Frame, chat: &str) -> Option<(u16, u16)> {
         let a = f.area();
         let buf = f.buffer_mut();
         for y in a.top()..a.bottom() {
@@ -758,7 +758,7 @@ impl Code {
             }
         }
         if a.width < 20 || a.height < 5 {
-            return;
+            return None;
         }
         let tw = if self.side { TREEW.min(a.width / 3) } else { 0 };
         let body = Rect::new(a.x, a.y + 1, a.width, a.height - 2);
@@ -810,12 +810,10 @@ impl Code {
         }
         if self.help {
             self.draw_help(f);
-        } else if let Some(p) = cur
-            && self.prompt.is_none()
-            && self.focus == Focus::Edit
-        {
-            f.set_cursor_position(p);
+            return None;
         }
+        cur.filter(|_| self.prompt.is_none() && self.focus == Focus::Edit)
+            .map(|p| (p.x, p.y))
     }
 
     fn draw_tabs(&self, f: &mut Frame, r: Rect, tw: u16) {
