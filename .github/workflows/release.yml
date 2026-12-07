@@ -160,8 +160,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/silvertree2010/noname:${{ steps.ctx.outputs.version }}
-            ghcr.io/silvertree2010/noname:latest
+            ghcr.io/noname-tools/noname:${{ steps.ctx.outputs.version }}
+            ghcr.io/noname-tools/noname:latest
 
   crates:
     needs: release

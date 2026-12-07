@@ -45,7 +45,7 @@ Also: Homebrew (`brew tap noname-tools/noname && brew trust noname-tools/noname 
 Docker (Claude Code is installed into the volume with Anthropic's installer on first start, then you sign in once):
 
 ```sh
-docker run -it --rm -v noname-home:/root -v "$PWD":/work ghcr.io/silvertree2010/noname
+docker run -it --rm -v noname-home:/root -v "$PWD":/work ghcr.io/noname-tools/noname
 ```
 
 ## Usage
