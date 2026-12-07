@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repo="Silvertree2010/noname"
+repo="noname-tools/noname"
 dir="${NONAME_INSTALL_DIR:-$HOME/.local/bin}"
 
 case "$(uname -s)" in

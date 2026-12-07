@@ -5,8 +5,8 @@ Every release run renders the files in this folder with the real version and che
 | target | where it goes |
 |---|---|
 | `aur/noname`, `aur/noname-bin`, `aur/noname-git` | one AUR repo each: `ssh://aur@aur.archlinux.org/<name>.git`, commit `PKGBUILD` and `.SRCINFO` |
-| `homebrew/noname.rb` | `Formula/noname.rb` in the tap repo `Silvertree2010/homebrew-noname` |
-| `scoop/noname.json` | `bucket/noname.json` in `Silvertree2010/scoop-noname`; `checkver` and `autoupdate` let Scoop pick up later releases |
+| `homebrew/noname.rb` | `Formula/noname.rb` in the tap repo `noname-tools/homebrew-noname` |
+| `scoop/noname.json` | `bucket/noname.json` in `noname-tools/scoop-noname`; `checkver` and `autoupdate` let Scoop pick up later releases |
 
 Render by hand: `packaging/render.sh <version> SHA256SUMS out/`.
 

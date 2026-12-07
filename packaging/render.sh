@@ -5,7 +5,7 @@ ver="$1"
 sums="$2"
 out="$3"
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="https://github.com/Silvertree2010/noname"
+repo="https://github.com/noname-tools/noname"
 
 rm -rf "$out"
 mkdir -p "$out"

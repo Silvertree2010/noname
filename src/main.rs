@@ -3015,7 +3015,7 @@ mod tests {
 
     #[test]
     fn wrapped_link_opens_whole() {
-        let u = "https://github.com/Silvertree2010/noname/blob/main/src/main.rs?plain=1#L255";
+        let u = "https://github.com/noname-tools/noname/blob/main/src/main.rs?plain=1#L255";
         let bl = wrapped(&format!("see {u} for it."), 30);
         assert!(bl.len() >= 4);
         let l = links(&bl, 0, bl.len(), 30);

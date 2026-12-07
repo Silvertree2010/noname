@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$repo = "Silvertree2010/noname"
+$repo = "noname-tools/noname"
 $dir = if ($env:NONAME_INSTALL_DIR) { $env:NONAME_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "noname\bin" }
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
 $target = "$arch-pc-windows-msvc"

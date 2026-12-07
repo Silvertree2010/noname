@@ -115,7 +115,7 @@ jobs:
           for r in homebrew-noname:tap:homebrew/noname.rb:Formula scoop-noname:bucket:scoop/noname.json:bucket; do
             IFS=: read -r repo key file dir <<< "$r"
             export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/$key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-            git clone -q "git@github.com:Silvertree2010/$repo.git" "/tmp/$repo"
+            git clone -q "git@github.com:noname-tools/$repo.git" "/tmp/$repo"
             cp "pkg/packaging/$file" "/tmp/$repo/$dir/"
             if ! git -C "/tmp/$repo" diff --quiet; then
               git -C "/tmp/$repo" commit -qam "noname $TAG"
