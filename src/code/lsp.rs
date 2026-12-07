@@ -184,6 +184,26 @@ pub fn trusted(root: &Path) -> bool {
     std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| Path::new(l) == root))
 }
 
+/// Forgets that the folder `root` was trusted.
+///
+/// # Errors
+///
+/// Fails when the list of trusted folders cannot be read or written.
+pub fn untrust(root: &Path) -> std::io::Result<()> {
+    let f = trust_file();
+    let s = match std::fs::read_to_string(&f) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let keep: String = s
+        .lines()
+        .filter(|l| Path::new(l) != root)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(f, keep)
+}
+
 /// Remembers that language servers may run the code of the project at `root`.
 ///
 /// # Errors

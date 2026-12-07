@@ -1698,7 +1698,7 @@ impl App {
         self.upr = Some(upd::check(force));
     }
 
-    /// An app that only runs the code view (`noname code [path]`): rooted at `p` when it is a folder, or at the file's folder with the file open.
+    /// An app that only runs the code view (`noname code [path]`): rooted at `p` when it is a folder, or with the file open, rooted at the working folder when the file is inside it and at the file's folder otherwise.
     #[must_use]
     pub fn solo(p: Option<&str>) -> Self {
         let mut a = App::new();
@@ -1706,7 +1706,9 @@ impl App {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let p = p.map_or_else(|| cwd.clone(), |x| cwd.join(x));
         let missing = !p.exists();
-        let (root, file) = if p.is_file() {
+        let (root, file) = if p.is_file() && p.starts_with(&cwd) {
+            (cwd.clone(), Some(p.clone()))
+        } else if p.is_file() {
             (
                 p.parent()
                     .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf),
@@ -4661,6 +4663,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     let st = Instant::now();
     let mut done = 0u64;
     let mut rz = false;
+    let mut shape = None;
     while !a.quit {
         a.cp.set(None);
         term.autoresize()?;
@@ -4684,11 +4687,13 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             selhl(f.buffer_mut(), a.msel.or_else(|| a.cvis()), tx.as_ref());
         }
         let cp = a.cp.get();
+        let bar = a.cv.then(|| a.code.as_ref().map(code::Code::bar)).flatten();
         let hs = {
             use std::hash::{Hash, Hasher};
             let mut h = Fx(0);
             term.current_buffer_mut().hash(&mut h);
             cp.hash(&mut h);
+            bar.hash(&mut h);
             h.finish()
         };
         if pv == Some(hs) && shot.is_none() {
@@ -4711,6 +4716,16 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             }
             fit(term.current_buffer_mut(), sys::depth());
             term.flush()?;
+            if shape != Some(bar) {
+                use ratatui::crossterm::cursor::SetCursorStyle as S;
+                let st = match bar {
+                    Some(true) => S::SteadyBar,
+                    Some(false) => S::SteadyBlock,
+                    None => S::DefaultUserShape,
+                };
+                execute!(io::stdout(), st)?;
+                shape = Some(bar);
+            }
             match cp {
                 Some(c) => {
                     term.show_cursor()?;
@@ -5824,6 +5839,7 @@ fn restore() -> io::Result<()> {
         o,
         LeaveAlternateScreen,
         DisableMouseCapture,
+        ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape,
         ratatui::crossterm::cursor::Show
     )?;
     sys::title_back();

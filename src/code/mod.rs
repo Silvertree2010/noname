@@ -225,6 +225,13 @@ impl Code {
         self.tree.reveal(&p);
     }
 
+    /// Whether the text cursor is drawn as a bar (typing) rather than a block (vim's normal and visual modes).
+    pub fn bar(&self) -> bool {
+        self.vim
+            .as_ref()
+            .is_none_or(|v| v.mode == vim::Mode::Insert)
+    }
+
     /// Shows `m` in the status line for a few seconds.
     pub fn say(&mut self, m: impl Into<String>) {
         self.msg = Some((m.into(), Instant::now()));
@@ -688,7 +695,17 @@ impl Code {
 
     fn trust_root(&mut self) {
         if self.trust {
-            self.say("this folder is trusted already");
+            if let Err(e) = lsp::untrust(&self.tree.root) {
+                self.say(format!("still trusted: {e}"));
+                return;
+            }
+            self.trust = false;
+            self.servers.clear();
+            self.nols.clear();
+            self.sent.clear();
+            self.diags.clear();
+            self.comp = None;
+            self.say("folder no longer trusted  ·  language servers stopped");
             return;
         }
         if let Err(e) = lsp::trust(&self.tree.root) {
@@ -2152,7 +2169,10 @@ impl Code {
             ("f12 / ctrl+o", "go to definition / jump back"),
             ("f8", "next problem"),
             ("f2", "vim keys on / off (:w :q, / n N, v V)"),
-            ("ctrl+k", "trust the folder so language servers may start"),
+            (
+                "ctrl+k",
+                "trust the folder so language servers may start, or stop trusting it",
+            ),
             ("ctrl+z / ctrl+y", "undo / redo"),
             (
                 "ctrl+c / x / v",
@@ -2437,7 +2457,9 @@ mod tests {
         std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
         let mut c = Code::new(s.path(), /* solo = */ true);
         c.open(&p);
+        assert!(c.bar());
         press(&mut c, K::F(2), M::NONE);
+        assert!(!c.bar());
         for ch in "jdd".chars() {
             press(&mut c, K::Char(ch), M::NONE);
         }
