@@ -758,6 +758,9 @@ impl Bg {
         let a = b.area;
         let (w, h) = (a.width, a.height);
         let base = BASE();
+        let rd = RD();
+        let wh = crate::pal::WH();
+        let li = crate::pal::LI();
         let s = (w as f32 * 0.4).min(h as f32 * 1.25).max(4.0);
         let (cx, cy) = (w as f32 / 2.0, h as f32 * 0.48);
         let ms = MS.load(Ordering::Relaxed);
@@ -775,6 +778,7 @@ impl Bg {
                 dy.atan2(1.3).clamp(-0.42, 0.42),
             )
         };
+        let mv = (ty - self.gz.0).abs() + (tp - self.gz.1).abs();
         self.gz.0 += (ty - self.gz.0) * 0.28;
         self.gz.1 += (tp - self.gz.1) * 0.28;
         let (sy, cyw) = self.gz.0.sin_cos();
@@ -789,99 +793,126 @@ impl Bg {
         const RB: f32 = 0.78;
         const CI: f32 = 0.84;
         let si = (1.0 - CI * CI).sqrt();
-        const RAMP: [&str; 9] = ["·", "°", "c", "o", "a", "O", "0", "8", "@"];
-        let rd = RD();
-        let wh = crate::pal::WH();
+        let pr = (0.4 + 0.04 * (t as f32 * 0.035).sin() - mv * 0.5).clamp(0.26, 0.46);
+        let (icu, icv) = (RB * cp * sy, RB * sp);
+        let (hu, hv) = (icu * 0.35 - 0.13, icv * 0.35 - 0.13);
+        let mid = |u: f32| 0.06 * (1.0 - u * u).max(0.0);
+        let top = |u: f32| {
+            let q = (1.0 - u * u).max(0.0);
+            mid(u) + (-0.52 * q.powf(0.85) - mid(u)) * op
+        };
+        let bot = |u: f32| {
+            let q = (1.0 - u * u).max(0.0);
+            mid(u) + (0.4 * q.powf(1.15) - mid(u)) * op
+        };
+        let dv = |f: &dyn Fn(f32) -> f32, u: f32| (f(u + 0.01) - f(u - 0.01)) / 0.02;
+        let ln = |du: f32, dv: f32| -> &'static str {
+            let k = ((dv.atan2(du) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(4);
+            ["-", "\\", "|", "/"][k as usize]
+        };
+        let free = |x: i32, y: i32| {
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                return false;
+            }
+            let r = y as usize * w as usize;
+            let f = |xx: i32| xx < 0 || xx >= w as i32 || !occ[r + xx as usize];
+            f(x) && f(x - 1) && f(x + 1)
+        };
+        let (cu, cv) = (1.0 / s, 2.0 / s);
+        let hit = |f: &dyn Fn(f32) -> f32, u: f32, v: f32| {
+            let (l, r) = (f(u - cu / 2.0), f(u + cu / 2.0));
+            v + cv / 2.0 > l.min(r) && v - cv / 2.0 <= l.max(r)
+        };
+        const SC: [&str; 4] = [" ", " ", ".", "·"];
+        const IR: [&str; 9] = [".", ":", "-", "=", "+", "*", "x", "%", "#"];
         for y in 0..h {
             for x in 0..w {
-                let i = y as usize * w as usize + x as usize;
-                let fr = |dx: i32| {
-                    let xx = x as i32 + dx;
-                    xx < 0 || xx >= w as i32 || !occ[y as usize * w as usize + xx as usize]
-                };
-                if !(fr(0) && fr(-1) && fr(1)) || occ[i] {
+                if !free(x as i32, y as i32) {
                     continue;
                 }
                 let u = (x as f32 + 0.5 - cx) / s;
                 let v = (y as f32 + 0.5 - cy) * 2.0 / s;
-                let q = (1.0 - u * u).max(0.0);
-                let mid = 0.06 * q;
-                let top = mid + (-0.52 * q.powf(0.85) - mid) * op;
-                let bot = mid + (0.4 * q.powf(1.15) - mid) * op;
-                let (l, c) = if u.abs() < 1.0 && v > top && v < bot {
-                    let ed = (v - top).min(bot - v);
-                    if ed < 0.035 {
-                        continue;
-                    }
-                    let r2 = u * u + v * v;
-                    if r2 >= RB * RB {
-                        continue;
-                    }
-                    let (nx, ny, nz) = (u / RB, v / RB, (RB * RB - r2).sqrt() / RB);
-                    let x1 = nx * cyw - nz * sy;
-                    let z1 = nx * sy + nz * cyw;
-                    let y2 = ny * cp - z1 * sp;
-                    let z2 = ny * sp + z1 * cp;
-                    let x2 = x1;
-                    let sh = (((v - top) / 0.18).min(1.0) * 0.45 + 0.55) * (0.5 + 0.5 * nz);
-                    if z2 > CI {
-                        let r = (x2 * x2 + y2 * y2).sqrt() / si;
-                        if r < 0.42 {
-                            let gx = u + 0.12;
-                            let gy = v + 0.1;
-                            if gx * gx + gy * gy * 0.6 < 0.0018 {
-                                (0.9, grad(&[base, wh], 0.4))
-                            } else {
-                                continue;
-                            }
-                        } else if r > 0.93 {
-                            continue;
-                        } else {
-                            let an = y2.atan2(x2);
-                            let st = 0.5
-                                + 0.25 * (an * 23.0 + (an * 7.0).sin() * 2.0).sin()
-                                + 0.25 * (an * 51.0 + r * 9.0).sin();
-                            let ring = (-(r - 0.52).powi(2) * 90.0).exp();
-                            let l = ((0.45 + 0.55 * st) * (1.0 - (r - 0.42) * 0.4) + ring * 0.2)
-                                .clamp(0.0, 1.0)
-                                * (0.4 + 0.6 * sh);
-                            let k = 0.14 + l * 0.34;
-                            let c = if st > 0.55 {
-                                grad(&[base, rd], k)
-                            } else {
-                                grad(&[base, grad(&[wh, rd], 0.6)], k * 0.75)
-                            };
-                            (l, c)
-                        }
-                    } else {
-                        let an = v.atan2(u);
-                        let vn = (an * 37.0 + (r2.sqrt() * 14.0).sin() * 1.6).sin();
-                        let l = (0.1 + 0.42 * sh).clamp(0.0, 1.0);
-                        if vn > 0.965 && r2.sqrt() > 0.42 {
-                            (l + 0.1, grad(&[base, rd], 0.08 + l * 0.2))
-                        } else {
-                            (l, grad(&[base, wh], 0.04 + l * 0.14))
-                        }
-                    }
-                } else {
+                let put = |b: &mut Buffer, g: &str, c: Color| {
+                    b[(x, y)].set_symbol(g).set_style(Style::new().fg(c));
+                };
+                let q = 1.0 - u * u;
+                let ins = u.abs() <= 1.0 && v > top(u) && v < bot(u);
+                if u.abs() <= 1.0 && hit(&top, u, v) {
+                    put(b, ln(1.0, dv(&top, u)), grad(&[base, wh], 0.3 + 0.15 * q));
+                    continue;
+                }
+                if u.abs() <= 1.0 && hit(&bot, u, v) {
+                    put(b, ln(1.0, dv(&bot, u)), grad(&[base, wh], 0.14 + 0.08 * q));
+                    continue;
+                }
+                if !ins {
                     let e = (u * u / 1.9 + v * v / 1.3).sqrt();
                     if e > 1.0 {
                         continue;
                     }
                     let hk = hsh(x as u64 * 7919 + y as u64 * 104729, 23);
-                    let d = (1.0 - e) * 9.0;
-                    if (hk % 100) as f32 >= d * 6.0 {
-                        continue;
-                    } else {
-                        let c = grad(&[base, grad(&[wh, rd], 0.5)], 0.05 + (1.0 - e) * 0.08);
-                        b[(x, y)]
-                            .set_symbol(if hk.is_multiple_of(3) { "▲" } else { "·" })
-                            .set_style(Style::new().fg(c));
+                    if (hk % 100) as f32 >= (1.0 - e) * 54.0 {
                         continue;
                     }
-                };
-                let ci = ((l * (RAMP.len() as f32 - 1.0)).round() as usize).min(RAMP.len() - 1);
-                b[(x, y)].set_symbol(RAMP[ci]).set_style(Style::new().fg(c));
+                    let c = grad(&[base, grad(&[wh, rd], 0.5)], 0.05 + (1.0 - e) * 0.08);
+                    put(b, if hk.is_multiple_of(3) { "▲" } else { "·" }, c);
+                    continue;
+                }
+                let tv = top(u);
+                let r2 = u * u + v * v;
+                if r2 >= RB * RB {
+                    continue;
+                }
+                let (nx, ny, nz) = (u / RB, v / RB, (RB * RB - r2).sqrt() / RB);
+                let x1 = nx * cyw - nz * sy;
+                let z1 = nx * sy + nz * cyw;
+                let y2 = ny * cp - z1 * sp;
+                let z2 = ny * sp + z1 * cp;
+                let sd = ((v - tv) / 0.22).clamp(0.0, 1.0);
+                let sh = (0.3 + 0.7 * sd) * (0.4 + 0.6 * nz);
+                let (gu, gv) = (u - hu, (v - hv) * 0.8);
+                let hl = gu * gu + gv * gv;
+                if z2 > CI && hl < 0.004 {
+                    let c = hl < 0.0013;
+                    put(
+                        b,
+                        if c { "@" } else { "o" },
+                        grad(&[base, wh], if c { 0.75 } else { 0.45 }),
+                    );
+                    continue;
+                }
+                if z2 > CI {
+                    let r = (x1 * x1 + y2 * y2).sqrt() / si;
+                    if r < pr || r > 1.0 {
+                        continue;
+                    }
+                    let an = y2.atan2(x1);
+                    let st = 0.5
+                        + 0.35 * (an * 13.0 + (an * 5.0).sin() * 1.5).sin()
+                        + 0.15 * (an * 31.0 + r * 6.0).sin();
+                    let rn = (r - pr) / (1.0 - pr);
+                    let col = (-(rn - 0.18).powi(2) * 70.0).exp();
+                    let lim = ((rn - 0.78) / 0.22).clamp(0.0, 1.0);
+                    let l = ((0.25 + 0.5 * st + 0.4 * col) * (1.0 - 0.5 * lim) * (0.5 + 0.5 * sh))
+                        .clamp(0.0, 1.0);
+                    let hu2 = grad(&[rd, li], 0.45 * (1.0 - rn));
+                    let c = grad(&[base, hu2, grad(&[hu2, wh], 0.5)], 0.12 + l * 0.5);
+                    let gi = if lim > 0.5 {
+                        IR.len() - 1
+                    } else {
+                        ((l * (IR.len() as f32 - 1.0)).round() as usize).min(IR.len() - 1)
+                    };
+                    put(b, IR[gi], c);
+                    continue;
+                }
+                let an = v.atan2(u);
+                let vn = (an * 31.0 + (r2.sqrt() * 13.0).sin() * 1.8).sin();
+                if vn > 0.975 && u.abs() > 0.5 {
+                    put(b, "~", grad(&[base, rd], 0.12 + sh * 0.15));
+                    continue;
+                }
+                let ci = ((sh * (SC.len() as f32 - 1.0)).round() as usize).min(SC.len() - 1);
+                put(b, SC[ci], grad(&[base, wh], 0.06 + sh * 0.14));
             }
         }
     }
