@@ -89,6 +89,103 @@ pub(crate) fn setdefcode(on: bool) {
     );
 }
 
+static PROF: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// Whether `n` can name a profile: letters, digits, `-` and `_`, so it stays one folder under home.
+pub(crate) fn profok(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Profile name from user input: `None` for the default (`default`, `~` or empty), `Err` when the name is not allowed.
+pub(crate) fn profname(s: &str) -> Result<Option<String>, ()> {
+    let s = s.trim();
+    let s = s.strip_prefix(".claude-").unwrap_or(s);
+    match s {
+        "" | "default" | "~" => Ok(None),
+        x if profok(x) => Ok(Some(x.to_string())),
+        _ => Err(()),
+    }
+}
+
+/// The profile noname starts with, saved in `/noname`.
+pub(crate) fn defprofile() -> Option<String> {
+    std::fs::read_to_string(crate::sys::cfgfile("profile"))
+        // lint-allow(swallowed-error): no profile file means the default profile
+        .ok()
+        // lint-allow(swallowed-error): a hand-edited name that is not allowed falls back to the default profile
+        .and_then(|x| profname(&x).ok().flatten())
+}
+
+/// Saves the profile noname starts with; `None` is the default profile.
+pub(crate) fn setdefprofile(n: Option<&str>) {
+    crate::wcfg(&crate::sys::cfgfile("profile"), n.unwrap_or("default"));
+}
+
+/// Active profile of this run; `None` is the default config folder.
+pub(crate) fn profile() -> Option<String> {
+    let Ok(mut p) = PROF.lock() else {
+        return None;
+    };
+    p.get_or_insert_with(defprofile).clone()
+}
+
+/// Sets the active profile; only takes effect for engines started afterwards.
+pub(crate) fn setprofile(n: Option<String>) {
+    if let Ok(mut p) = PROF.lock() {
+        *p = Some(n);
+    }
+}
+
+/// Config folder of profile `n`: `~/.claude-<n>`.
+pub(crate) fn profdir(n: &str) -> String {
+    let h = crate::sys::home();
+    if cfg!(windows) {
+        format!("{h}\\.claude-{n}")
+    } else {
+        format!("{h}/.claude-{n}")
+    }
+}
+
+/// Claude Code's config folder for this run: the active profile's, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub(crate) fn claude_dir() -> String {
+    if let Some(n) = profile() {
+        return profdir(&n);
+    }
+    std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| {
+            let h = crate::sys::home();
+            if cfg!(windows) {
+                format!("{h}\\.claude")
+            } else {
+                format!("{h}/.claude")
+            }
+        })
+}
+
+/// Names of the existing profiles, sorted: every `~/.claude-<name>` folder.
+pub(crate) fn profiles() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(crate::sys::home())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|x| x.strip_prefix(".claude-"))
+                .filter(|x| profok(x))
+                .map(str::to_string)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 static KIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 static TOK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -162,6 +259,9 @@ pub(crate) fn tokenv_pub(c: &mut Command) {
 }
 
 fn tokenv(c: &mut Command) {
+    if let Some(n) = profile() {
+        c.env("CLAUDE_CONFIG_DIR", profdir(&n));
+    }
     match TOK.lock().ok().and_then(|t| t.clone()) {
         Some(t) => {
             c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
@@ -843,9 +943,7 @@ pub(crate) fn pdir_pub(cwd: &str) -> String {
 }
 
 fn pdir(cwd: &str) -> String {
-    let base = std::env::var("CLAUDE_CONFIG_DIR")
-        .unwrap_or_else(|_| format!("{}/.claude", crate::sys::home()));
-    format!("{base}/projects/{}", esc(cwd))
+    format!("{}/projects/{}", claude_dir(), esc(cwd))
 }
 
 fn esc(cwd: &str) -> String {
@@ -1135,6 +1233,16 @@ impl App {
                 v.push((c.into(), d.into()));
             }
         }
+        if self.lv.is_some() {
+            v.retain(|x| x.0 != "profile");
+            v.push((
+                "profile".into(),
+                format!(
+                    "claude config folder, before the first message  ·  now {}",
+                    profile().as_deref().unwrap_or("default")
+                ),
+            ));
+        }
         if self.swok() {
             let pc = swcmd();
             v.retain(|x| Some(&x.0) != pc.as_ref());
@@ -1194,11 +1302,7 @@ impl App {
         };
         let status = crate::usage::status_lines(&self.cinfo, &self.cset, &self.cmcp, &here);
         let config = crate::usage::config_lines(&self.cset);
-        let home = crate::sys::home();
-        let dir = std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .filter(|x| !x.is_empty())
-            .unwrap_or_else(|| format!("{home}/.claude"));
+        let dir = claude_dir();
         let tz = crate::sys::utc_offset();
         let today = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1370,6 +1474,7 @@ impl App {
                 );
             }
             "quit" | "exit" => self.quit = true,
+            "profile" => self.lprofile(arg),
             "switch" if self.swok() => self.lswitch(),
             x if self.swok() && swcmd().as_deref() == Some(x) => self.lswitch(),
             "resume" | "continue" if arg.is_empty() => {
@@ -1601,6 +1706,72 @@ impl App {
             "account  work"
         } else {
             "account  personal"
+        });
+    }
+
+    /// Whether nothing went to the engine yet: no message, no engine command and no resumed session.
+    pub(crate) fn unsent(&self) -> bool {
+        !self.busy
+            && self.lv.as_ref().is_some_and(|l| !resumes(&l.args))
+            && !self
+                .bs
+                .iter()
+                .any(|b| matches!(b, B::U(..)) || matches!(b, B::Sys(x) if x.starts_with('/')))
+    }
+
+    /// Active profile name for the footer; `None` for the default folder or another engine.
+    pub fn prof(&self) -> Option<String> {
+        self.lv.as_ref().and(profile())
+    }
+
+    /// `/profile [name]`: restarts Claude with the config folder `~/.claude-<name>`, creating it when missing.
+    /// Without a name it opens the picker. Refused once the session has started.
+    pub(crate) fn lprofile(&mut self, arg: &str) {
+        if !self.unsent() {
+            self.toast("profile can only be changed before the first message");
+            return;
+        }
+        if arg.trim().is_empty() {
+            self.profpicker();
+            return;
+        }
+        let Ok(n) = profname(arg) else {
+            self.toast("profile names use letters, digits, - and _");
+            return;
+        };
+        if let Some(n) = &n
+            && let Err(e) = std::fs::create_dir_all(profdir(n))
+        {
+            self.toast(format!("cannot create {}: {e}", profdir(n)));
+            return;
+        }
+        setprofile(n.clone());
+        self.lcmd("clear");
+        self.toast(format!("profile  {}", n.as_deref().unwrap_or("default")));
+    }
+
+    /// Opens the profile picker: the default folder and every `~/.claude-<name>`.
+    pub(crate) fn profpicker(&mut self) {
+        let cur = profile().unwrap_or_else(|| "default".into());
+        let home = crate::sys::home();
+        let items: Vec<(String, String, String)> = std::iter::once("default".to_string())
+            .chain(profiles())
+            .map(|n| {
+                let d = if n == "default" {
+                    format!("{home}/.claude")
+                } else {
+                    profdir(&n)
+                };
+                (n.clone(), rel(&d), n)
+            })
+            .collect();
+        let sel = items.iter().position(|x| x.2 == cur).unwrap_or(0);
+        self.pk = Some(crate::Pk {
+            kind: 6,
+            title: "profile  ·  /profile <name> makes a new one".into(),
+            items,
+            sel,
+            ..Default::default()
         });
     }
 
@@ -3499,6 +3670,36 @@ mod arg_tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn profile_names() {
+        assert_eq!(profname("work"), Ok(Some("work".into())));
+        assert_eq!(profname(" .claude-octo_1 "), Ok(Some("octo_1".into())));
+        assert_eq!(profname("default"), Ok(None));
+        assert_eq!(profname(""), Ok(None));
+        assert_eq!(profname("../x"), Err(()));
+        assert_eq!(profname("a b"), Err(()));
+        assert_eq!(profname(&"x".repeat(65)), Err(()));
+    }
+
+    #[test]
+    fn profile_dir_is_under_home() {
+        let d = profdir("work");
+        assert!(d.starts_with(&crate::sys::home()));
+        assert!(d.ends_with(".claude-work"));
+    }
+
+    #[test]
+    fn profile_refused_without_a_fresh_claude_session() {
+        let mut a = App::new();
+        a.lprofile("work");
+        assert!(
+            a.toast
+                .as_ref()
+                .is_some_and(|t| t.0.starts_with("profile can only be changed"))
+        );
+        assert!(a.pk.is_none());
     }
 
     #[test]
