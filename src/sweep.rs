@@ -111,11 +111,9 @@ fn save(k: &str, v: &str) {
     }
 }
 
-/// Claude's own folder (`CLAUDE_CONFIG_DIR` or `~/.claude`).
+/// Claude's own folder for the active profile (`~/.claude-<name>`, `CLAUDE_CONFIG_DIR` or `~/.claude`).
 fn base() -> PathBuf {
-    std::env::var("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(&sys::home()).join(".claude"))
+    PathBuf::from(crate::live::claude_dir())
 }
 
 /// A session id as Claude writes it (hex and dashes). Anything else is refused, so an odd id can

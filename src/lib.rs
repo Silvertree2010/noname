@@ -770,7 +770,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs).
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile.
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -1835,6 +1835,7 @@ impl App {
             },
             Setting::MoveFolder => sweep::folder(),
             Setting::CodeMode => on(live::defcode()),
+            Setting::Profile => live::defprofile().unwrap_or_else(|| "default".into()),
             Setting::CheckUpdates => {
                 if self.ups.is_empty() {
                     format!("{}  {}", upd::short(), upd::DATE)
@@ -1849,6 +1850,7 @@ impl App {
     fn nback(&mut self, r: Setting) {
         match r {
             Setting::DefaultEffort => self.cycleff(/* up = */ false),
+            Setting::Profile => self.cycprof(/* up = */ false),
             Setting::Layout(j) => {
                 let n = LAYOUT[j].1.len();
                 setlay(j, (lay(j) + n - 1) % n);
@@ -1925,8 +1927,23 @@ impl App {
                 live::setcodemode(v);
                 self.toast(format!("code mode at start  {}", on(v)));
             }
+            Setting::Profile => self.cycprof(/* up = */ true),
             Setting::CheckUpdates => self.upcheck(/* force = */ true),
         }
+    }
+
+    /// Steps the profile noname starts with through the default and every `~/.claude-<name>` folder.
+    pub fn cycprof(&mut self, up: bool) {
+        let mut v: Vec<Option<String>> = vec![None];
+        v.extend(live::profiles().into_iter().map(Some));
+        let n = v.len();
+        let i = v.iter().position(|x| *x == live::defprofile()).unwrap_or(0);
+        let j = if up { (i + 1) % n } else { (i + n - 1) % n };
+        live::setdefprofile(v[j].as_deref());
+        self.toast(format!(
+            "profile at start  {}  (next start)",
+            v[j].as_deref().unwrap_or("default")
+        ));
     }
 
     /// Steps the default effort setting to the next (`up`) or previous level; the first step means Claude's own default.
@@ -2545,6 +2562,10 @@ impl App {
                 self.seteffort(&key);
             }
             2 => self.mcpact(&key, alt),
+            6 => {
+                self.pk = None;
+                self.lprofile(&key);
+            }
             3 => {
                 let lines = difflines(self.diff.as_ref(), &key);
                 if let Some(p) = &mut self.pk {
@@ -4609,6 +4630,37 @@ impl std::hash::Hasher for Fx {
     }
 }
 
+/// Takes `--profile <name>` or `--profile=<name>` out of `args`, creates the folder and makes it the active profile.
+fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
+    let mut o = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    let mut val = None;
+    while let Some(x) = it.next() {
+        if x == "--profile" {
+            val = Some(it.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--profile needs a name")
+            })?);
+        } else if let Some(v) = x.strip_prefix("--profile=") {
+            val = Some(v.to_string());
+        } else {
+            o.push(x);
+        }
+    }
+    if let Some(v) = val {
+        let Ok(n) = live::profname(&v) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad profile name {v:?}: use letters, digits, - and _"),
+            ));
+        };
+        if let Some(n) = &n {
+            std::fs::create_dir_all(live::profdir(n))?;
+        }
+        live::setprofile(n);
+    }
+    Ok(o)
+}
+
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let oc = args.iter().any(|x| x == "--opencode")
@@ -4623,6 +4675,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
         live::setcodemode(/* on = */ true);
     }
+    let args = profarg(args)?;
     let args: Vec<String> = args
         .into_iter()
         .filter(|x| {
@@ -5229,6 +5282,8 @@ pub enum Setting {
     MoveFolder,
     /// Code mode on at start.
     CodeMode,
+    /// Claude config profile at start.
+    Profile,
     /// Runs an update check by hand.
     CheckUpdates,
 }
@@ -5251,13 +5306,14 @@ impl Setting {
             Setting::SessionFiles => "session files on /clear",
             Setting::MoveFolder => "move folder",
             Setting::CodeMode => "code mode at start",
+            Setting::Profile => "profile at start",
             Setting::CheckUpdates => "check for updates",
         }
     }
 }
 
 /// The rows of the `/noname` settings menu, top to bottom. The menu selection is an index into this list.
-pub const SETTINGS: [Setting; 22] = [
+pub const SETTINGS: [Setting; 23] = [
     Setting::Updates,
     Setting::Theme,
     Setting::DefaultPermission,
@@ -5279,6 +5335,7 @@ pub const SETTINGS: [Setting; 22] = [
     Setting::SessionFiles,
     Setting::MoveFolder,
     Setting::CodeMode,
+    Setting::Profile,
     Setting::CheckUpdates,
 ];
 
@@ -5764,6 +5821,7 @@ mod settings_tests {
                 "session files on /clear",
                 "move folder",
                 "code mode at start",
+                "profile at start",
                 "check for updates",
             ]
         );
@@ -6574,6 +6632,18 @@ mod fix_tests {
         assert_eq!(hidset("5h,week", "5h", true), "week");
         assert_eq!(hidset("", "context", true), "");
         assert_eq!(bmask("5h,week"), 1);
+    }
+
+    #[test]
+    fn profile_flag_is_taken_out_of_the_args() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            profarg(v(&["-c", "--profile", "default", "--model", "x"])).ok(),
+            Some(v(&["-c", "--model", "x"]))
+        );
+        assert_eq!(profarg(v(&["--profile=default"])).ok(), Some(vec![]));
+        assert!(profarg(v(&["--profile"])).is_err());
+        assert!(profarg(v(&["--profile", "../etc"])).is_err());
     }
 
     #[test]

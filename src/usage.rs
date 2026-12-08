@@ -286,11 +286,7 @@ pub(crate) fn status_lines(
 /// The CLAUDE.md files Claude reads for this folder, shortened with `~` and relative paths.
 fn memory_files(cwd: &str) -> Vec<String> {
     let home = crate::sys::home();
-    let cfg = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .filter(|x| !x.is_empty())
-        .unwrap_or_else(|| format!("{home}/.claude"));
-    memory_files_in(cwd, &home, &cfg)
+    memory_files_in(cwd, &home, &crate::live::claude_dir())
 }
 
 fn memory_files_in(cwd: &str, home: &str, cfg: &str) -> Vec<String> {

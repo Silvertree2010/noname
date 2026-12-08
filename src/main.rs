@@ -2536,6 +2536,9 @@ impl V for V1 {
         } else {
             vec![]
         };
+        if let Some(p) = a.prof() {
+            model.push(Span::styled(format!("{p}  "), st(L2()).bold()));
+        }
         if a.code_on() {
             model.push(Span::styled("code mode  ", st(L2()).bold()));
         }
