@@ -364,13 +364,31 @@ pub fn on_close(f: fn()) {
                 });
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    exit_now();
+                    hard_exit();
                 });
                 let _ = sg.forever().next();
-                exit_now();
+                hard_exit();
             }
         });
     }
+}
+
+#[cfg(unix)]
+static HARD: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what runs right before noname exits without finishing its cleanup (a second signal, or
+/// the cleanup took two seconds). It must be quick: killing the child processes, for example.
+#[cfg(unix)]
+pub fn on_hard(f: fn()) {
+    HARD.get_or_init(|| f);
+}
+
+#[cfg(unix)]
+fn hard_exit() -> ! {
+    if let Some(f) = HARD.get() {
+        let _ = std::panic::catch_unwind(f);
+    }
+    exit_now()
 }
 
 #[cfg(unix)]
