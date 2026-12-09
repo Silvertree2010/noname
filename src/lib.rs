@@ -4818,8 +4818,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             pv = None;
         }
         if let Some(c) = a.ext.take() {
-            let sid = a.lhandoff();
-            let r = handoff(|| live::interactive(&c, &sid));
+            let args = a.lhandoff();
+            let r = handoff(|| live::interactive(&c, &args));
             a.lback(&c, r);
             term.clear()?;
             pv = None;
