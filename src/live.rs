@@ -62,32 +62,33 @@ fn init() -> Value {
 /// (measured with Claude Code 2.1.337); more are learned at run time from `unavailable_headless`.
 static TTY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-const TTY0: [&str; 20] = [
-    "login",
-    "logout",
-    "add-dir",
-    "bashes",
-    "branch",
-    "export",
-    "hooks",
-    "ide",
-    "keybindings",
-    "memory",
-    "permissions",
-    "plugin",
-    "privacy-settings",
-    "release-notes",
-    "rewind",
-    "sandbox",
-    "statusline",
-    "tasks",
-    "terminal-setup",
-    "vim",
+const TTY0: [(&str, &str); 18] = [
+    ("login", "sign in or switch Anthropic accounts"),
+    ("logout", "sign out from your Anthropic account"),
+    ("add-dir", "add a working directory"),
+    ("branch", "branch the conversation at this point"),
+    (
+        "export",
+        "export the conversation to a file or the clipboard",
+    ),
+    ("hooks", "manage hook configurations"),
+    ("ide", "manage IDE integrations"),
+    ("keybindings", "edit Claude Code keybindings"),
+    ("memory", "edit Claude memory files"),
+    ("permissions", "manage allow and deny tool permission rules"),
+    ("plugin", "manage Claude Code plugins"),
+    ("privacy-settings", "view and update privacy settings"),
+    ("release-notes", "view Claude Code release notes"),
+    ("rewind", "restore code or conversation to an earlier point"),
+    ("sandbox", "configure the bash sandbox"),
+    ("statusline", "set up Claude Code's status line"),
+    ("terminal-setup", "set up terminal key bindings"),
+    ("vim", "toggle vim editing in Claude Code"),
 ];
 
 /// Whether the slash command `c` only works in interactive Claude Code.
 pub(crate) fn needs_tty(c: &str) -> bool {
-    TTY0.contains(&c) || TTY.lock().is_ok_and(|v| v.iter().any(|x| x == c))
+    TTY0.iter().any(|x| x.0 == c) || TTY.lock().is_ok_and(|v| v.iter().any(|x| x == c))
 }
 
 fn learn_tty(c: &str) {
@@ -98,15 +99,20 @@ fn learn_tty(c: &str) {
     }
 }
 
-/// Runs `/cmd` in interactive Claude Code on this terminal, resuming `sid` when it is not empty,
-/// and waits until the user leaves it.
-pub(crate) fn interactive(cmd: &str, sid: &str) -> io::Result<std::process::ExitStatus> {
+/// Runs `/cmd` in interactive Claude Code on this terminal, resuming `sid` when it is not empty.
+/// Returns what the command printed. On Unix it comes back by itself once the command is done;
+/// on Windows it waits until the user leaves Claude Code.
+pub(crate) fn interactive(cmd: &str, sid: &str) -> io::Result<String> {
     let mut c = Command::new(crate::sys::bin("claude"));
     tokenv(&mut c);
     if !sid.is_empty() {
         c.args(["--resume", sid]);
     }
-    c.arg(format!("/{cmd}")).envs_remove_list().status()
+    c.arg(format!("/{cmd}")).envs_remove_list();
+    #[cfg(unix)]
+    return crate::tty::relay(&mut c, cmd);
+    #[cfg(windows)]
+    c.status().map(|_| String::new())
 }
 
 static CMODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
@@ -1225,6 +1231,23 @@ impl App {
                 "dictate: whisper or parakeet, runs on this machine".into(),
             ));
         }
+        if self.lv.is_some() {
+            let learned = TTY.lock().map(|t| t.clone()).unwrap_or_default();
+            let tty = TTY0
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .chain(learned.into_iter().map(|a| (a, String::new())));
+            for (a, b) in tty {
+                if !v.iter().any(|x| x.0 == a) {
+                    v.push((
+                        a,
+                        format!("{b} · opens Claude Code")
+                            .trim_start_matches(" · ")
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         v.retain(|x| x.0 != "phone");
         v.push((
             "phone".into(),
@@ -1537,7 +1560,9 @@ impl App {
                 }
             }
             "resume" => self.lresume(arg.trim()),
-            x if needs_tty(x) => self.ext = Some(r.to_string()),
+            x if needs_tty(x) || (self.code_on() && self.headless_lacks(x)) => {
+                self.ext = Some(r.to_string())
+            }
             #[cfg(unix)]
             _ if self.code_on() => self.cmslash(r),
             _ => {
@@ -1560,6 +1585,14 @@ impl App {
                 self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
             }
         }
+    }
+
+    /// Whether `claude -p` did not list `c` among its commands. In Code Mode the hidden pty gives no
+    /// "isn't available" notice, so such commands go to visible Claude Code instead.
+    fn headless_lacks(&self, c: &str) -> bool {
+        self.lv
+            .as_ref()
+            .is_some_and(|l| !l.cmds.is_empty() && !l.cmds.iter().any(|x| x.0 == c))
     }
 
     /// Stops the engine before interactive Claude Code takes the terminal, so only one process
@@ -1590,16 +1623,23 @@ impl App {
     }
 
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
-    pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<std::process::ExitStatus>) {
+    pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<String>) {
         if self.session_id().is_empty() {
             self.lcmd("clear");
         } else {
             self.revive();
         }
-        self.bs.push(B::Sys(match r {
-            Ok(_) => format!("/{cmd} ran in Claude Code"),
-            Err(e) => format!("/{cmd}: Claude Code could not start: {e}"),
-        }));
+        match r {
+            Ok(o) => {
+                self.bs.push(B::Sys(format!("/{cmd} ran in Claude Code")));
+                if !o.trim().is_empty() {
+                    self.bs.push(B::T(o));
+                }
+            }
+            Err(e) => self
+                .bs
+                .push(B::Sys(format!("/{cmd}: Claude Code could not start: {e}"))),
+        }
     }
 
     fn lbtw(&mut self, q: &str) {
@@ -3963,6 +4003,7 @@ mod queue_tests {
     #[test]
     fn interactive_only_commands_go_to_claude_code() {
         let (mut a, _c) = fake();
+        assert!(a.cmds().iter().any(|c| c.0 == "memory"));
         a.lcmd("login");
         assert_eq!(a.ext.as_deref(), Some("login"));
         a.ext = None;
@@ -3971,6 +4012,7 @@ mod queue_tests {
         a.ev(json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "/frobnicate isn't available in this environment."}]}, "local_command_outcome": {"kind": "unavailable_headless"}}));
         assert_eq!(a.ext.as_deref(), Some("frobnicate now"));
         assert!(needs_tty("frobnicate"));
+        assert!(a.cmds().iter().any(|c| c.0 == "frobnicate"));
         a.ev(json!({"type": "result", "subtype": "success", "result": "/frobnicate isn't available in this environment.", "total_cost_usd": 0.0, "duration_ms": 0, "usage": {}}));
         assert!(
             !a.bs
