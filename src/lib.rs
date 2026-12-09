@@ -18,6 +18,8 @@ mod proj;
 pub(crate) mod scratch;
 pub mod sweep;
 pub mod sys;
+#[cfg(unix)]
+mod tty;
 pub mod upd;
 mod usage;
 #[cfg(feature = "voice")]
