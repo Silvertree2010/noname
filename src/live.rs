@@ -58,6 +58,57 @@ fn init() -> Value {
     v
 }
 
+/// Slash commands that `claude -p` answers with "isn't available in this environment"
+/// (measured with Claude Code 2.1.337); more are learned at run time from `unavailable_headless`.
+static TTY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+const TTY0: [&str; 20] = [
+    "login",
+    "logout",
+    "add-dir",
+    "bashes",
+    "branch",
+    "export",
+    "hooks",
+    "ide",
+    "keybindings",
+    "memory",
+    "permissions",
+    "plugin",
+    "privacy-settings",
+    "release-notes",
+    "rewind",
+    "sandbox",
+    "statusline",
+    "tasks",
+    "terminal-setup",
+    "vim",
+];
+
+/// Whether the slash command `c` only works in interactive Claude Code.
+pub(crate) fn needs_tty(c: &str) -> bool {
+    TTY0.contains(&c) || TTY.lock().is_ok_and(|v| v.iter().any(|x| x == c))
+}
+
+fn learn_tty(c: &str) {
+    if let Ok(mut v) = TTY.lock()
+        && !v.iter().any(|x| x == c)
+    {
+        v.push(c.to_string());
+    }
+}
+
+/// Runs `/cmd` in interactive Claude Code on this terminal, resuming `sid` when it is not empty,
+/// and waits until the user leaves it.
+pub(crate) fn interactive(cmd: &str, sid: &str) -> io::Result<std::process::ExitStatus> {
+    let mut c = Command::new(crate::sys::bin("claude"));
+    tokenv(&mut c);
+    if !sid.is_empty() {
+        c.args(["--resume", sid]);
+    }
+    c.arg(format!("/{cmd}")).envs_remove_list().status()
+}
+
 static CMODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// Whether new messages go to a Claude Code session with Code Mode on.
@@ -1486,6 +1537,7 @@ impl App {
                 }
             }
             "resume" => self.lresume(arg.trim()),
+            x if needs_tty(x) => self.ext = Some(r.to_string()),
             #[cfg(unix)]
             _ if self.code_on() => self.cmslash(r),
             _ => {
@@ -1508,6 +1560,46 @@ impl App {
                 self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
             }
         }
+    }
+
+    /// Stops the engine before interactive Claude Code takes the terminal, so only one process
+    /// writes the session. Returns the session id to resume there, empty when it has no transcript yet.
+    pub(crate) fn lhandoff(&mut self) -> String {
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.busy = false;
+        self.sb = None;
+        let Some(l) = &mut self.lv else {
+            return String::new();
+        };
+        #[cfg(unix)]
+        {
+            l.cs = None;
+        }
+        reap(&mut l.ch);
+        l.dead = true;
+        l.areq = None;
+        l.pq.clear();
+        if l.sid.is_empty()
+            || !std::path::Path::new(&format!("{}/{}.jsonl", pdir(&cwd), l.sid)).exists()
+        {
+            l.sid.clear();
+        }
+        l.sid.clone()
+    }
+
+    /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
+    pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<std::process::ExitStatus>) {
+        if self.session_id().is_empty() {
+            self.lcmd("clear");
+        } else {
+            self.revive();
+        }
+        self.bs.push(B::Sys(match r {
+            Ok(_) => format!("/{cmd} ran in Claude Code"),
+            Err(e) => format!("/{cmd}: Claude Code could not start: {e}"),
+        }));
     }
 
     fn lbtw(&mut self, q: &str) {
@@ -2778,6 +2870,22 @@ impl App {
                 self.retry = None;
                 self.se(&e["event"])
             }
+            "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
+                let tb = self.lv.as_ref().map(|l| l.tb).unwrap_or(0);
+                let c = self
+                    .bs
+                    .iter()
+                    .skip(tb.saturating_sub(1))
+                    .rev()
+                    .find_map(|b| match b {
+                        B::Sys(x) => x.strip_prefix('/').map(str::to_string),
+                        _ => None,
+                    });
+                if let Some(c) = c {
+                    learn_tty(c.split(' ').next().unwrap_or(""));
+                    self.ext = Some(c);
+                }
+            }
             "assistant" => {
                 // the model that really answered; keeps the name on screen true whatever changed it
                 let m = sv(&e["message"], "model");
@@ -3165,7 +3273,9 @@ impl App {
                     .iter()
                     .skip(tb)
                     .any(|b| matches!(b, B::T(_) | B::Tl(_)));
-                if (quiet || e["is_error"] == true) && !txt.trim().is_empty() {
+                if self.ext.is_some() {
+                    // the "isn't available" notice: the command runs in interactive Claude Code instead
+                } else if (quiet || e["is_error"] == true) && !txt.trim().is_empty() {
                     self.bs.push(B::T(txt));
                 } else if txt.trim().is_empty()
                     && let Some(x) = rerr(&e)
@@ -3848,6 +3958,25 @@ mod queue_tests {
         assert!(matches!(a.bs.last(), Some(B::U(t, _)) if t == "from the phone"));
         a.ev(json!({"type": "system", "subtype": "bridge_state", "state": "failed"}));
         assert!(a.lv.as_ref().is_some_and(|l| !l.rc));
+    }
+
+    #[test]
+    fn interactive_only_commands_go_to_claude_code() {
+        let (mut a, _c) = fake();
+        a.lcmd("login");
+        assert_eq!(a.ext.as_deref(), Some("login"));
+        a.ext = None;
+        a.lcmd("frobnicate now");
+        assert!(a.ext.is_none());
+        a.ev(json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "/frobnicate isn't available in this environment."}]}, "local_command_outcome": {"kind": "unavailable_headless"}}));
+        assert_eq!(a.ext.as_deref(), Some("frobnicate now"));
+        assert!(needs_tty("frobnicate"));
+        a.ev(json!({"type": "result", "subtype": "success", "result": "/frobnicate isn't available in this environment.", "total_cost_usd": 0.0, "duration_ms": 0, "usage": {}}));
+        assert!(
+            !a.bs
+                .iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("isn't available")))
+        );
     }
 
     fn result(a: &mut App) {

@@ -729,6 +729,8 @@ pub struct App {
     pub fhide: Option<String>,
     /// Set when Ctrl+G asks to edit the input in an external editor.
     pub edit: bool,
+    /// Slash command that only works in interactive Claude Code; the loop hands the terminal to it.
+    pub ext: Option<String>,
     /// API retry notice and the tick until which it is shown, if a request is being retried.
     pub retry: Option<(String, u64)>,
     /// Running hooks as (id, event name, tick it started at).
@@ -1085,6 +1087,7 @@ impl App {
             fqt: 0,
             fhide: None,
             edit: false,
+            ext: None,
             retry: None,
             hooks: vec![],
             stitle: String::new(),
@@ -4812,6 +4815,13 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             term.clear()?;
             pv = None;
         }
+        if let Some(c) = a.ext.take() {
+            let sid = a.lhandoff();
+            let r = handoff(|| live::interactive(&c, &sid));
+            a.lback(&c, r);
+            term.clear()?;
+            pv = None;
+        }
         if sys::ctrlc() {
             a.key(KeyEvent::new(KeyCode::Char('c'), Km::CONTROL));
         }
@@ -5609,15 +5619,25 @@ fn editor(s: &str) -> Option<String> {
                 "vi".into()
             }
         });
+    let mut v = ed.split_whitespace();
+    let ok = handoff(|| {
+        std::process::Command::new(v.next().unwrap_or("vi"))
+            .args(v)
+            .arg(&f)
+            .status()
+            .is_ok_and(|x| x.success())
+    });
+    let r = if ok { readopt(&f) } else { None };
+    rmfile(&f);
+    r
+}
+
+/// Gives the terminal to `f` (an editor or interactive Claude Code) and takes it back afterwards.
+fn handoff<R>(f: impl FnOnce() -> R) -> R {
     sys::hold_int(/* on = */ true);
     restore_logged();
-    let mut v = ed.split_whitespace();
-    let ok = std::process::Command::new(v.next().unwrap_or("vi"))
-        .args(v)
-        .arg(&f)
-        .status()
-        .is_ok_and(|x| x.success());
-    // a Ctrl+C pressed in the editor belongs to the editor, not to noname
+    let r = f();
+    // a Ctrl+C pressed in the child belongs to the child, not to noname
     let _ = sys::ctrlc();
     let _ = enable_raw_mode();
     let mut out = io::stdout();
@@ -5632,8 +5652,6 @@ fn editor(s: &str) -> Option<String> {
     let _ = execute!(out, ratatui::crossterm::event::EnableBracketedPaste);
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
     sys::hold_int(/* on = */ false);
-    let r = if ok { readopt(&f) } else { None };
-    rmfile(&f);
     r
 }
 
