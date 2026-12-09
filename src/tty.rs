@@ -122,7 +122,7 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
             &mut s,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut w,
+            &w as *const _ as *mut _,
         )
     } != 0
     {
