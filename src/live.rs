@@ -99,15 +99,34 @@ fn learn_tty(c: &str) {
     }
 }
 
-/// Runs `/cmd` in interactive Claude Code on this terminal, resuming `sid` when it is not empty.
+/// The session Claude Code switched to while running a command (`/branch` prints "You're now in
+/// the new one (<id>)"): the first session id in `out` other than `sid` that `has` a transcript.
+fn moved(out: &str, sid: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    let flat: String = out.lines().map(str::trim).collect::<Vec<_>>().join("");
+    let ok = |w: &str| {
+        w.len() == 36
+            && w.char_indices().all(|(i, c)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    c == '-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            })
+    };
+    [out, flat.as_str()].into_iter().find_map(|t| {
+        t.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+            .find(|w| ok(w) && *w != sid && has(w))
+            .map(str::to_string)
+    })
+}
+
+/// Runs `/cmd` in interactive Claude Code on this terminal with the extra `args` from `lhandoff`.
 /// Returns what the command printed. On Unix it comes back by itself once the command is done;
 /// on Windows it waits until the user leaves Claude Code.
-pub(crate) fn interactive(cmd: &str, sid: &str) -> io::Result<String> {
+pub(crate) fn interactive(cmd: &str, args: &[String]) -> io::Result<String> {
     let mut c = Command::new(crate::sys::bin("claude"));
     tokenv(&mut c);
-    if !sid.is_empty() {
-        c.args(["--resume", sid]);
-    }
+    c.args(args);
     c.arg(format!("/{cmd}")).envs_remove_list();
     #[cfg(unix)]
     return crate::tty::relay(&mut c, cmd);
@@ -1561,7 +1580,13 @@ impl App {
             }
             "resume" => self.lresume(arg.trim()),
             x if needs_tty(x) || (self.code_on() && self.headless_lacks(x)) => {
-                self.ext = Some(r.to_string())
+                if self.busy {
+                    self.toast(format!(
+                        "/{x} opens Claude Code, try again when the turn is done"
+                    ));
+                } else {
+                    self.ext = Some(r.to_string());
+                }
             }
             #[cfg(unix)]
             _ if self.code_on() => self.cmslash(r),
@@ -1596,15 +1621,18 @@ impl App {
     }
 
     /// Stops the engine before interactive Claude Code takes the terminal, so only one process
-    /// writes the session. Returns the session id to resume there, empty when it has no transcript yet.
-    pub(crate) fn lhandoff(&mut self) -> String {
+    /// writes the session. Returns the arguments for it: the session to resume (when it has a
+    /// transcript), the model and the permission mode of this session.
+    pub(crate) fn lhandoff(&mut self) -> Vec<String> {
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         self.busy = false;
         self.sb = None;
+        let mode = PM[self.mode];
+        let byp = self.bypok();
         let Some(l) = &mut self.lv else {
-            return String::new();
+            return vec![];
         };
         #[cfg(unix)]
         {
@@ -1619,11 +1647,33 @@ impl App {
         {
             l.sid.clear();
         }
-        l.sid.clone()
+        let mut a = vec![];
+        if !l.sid.is_empty() {
+            a.extend(["--resume".to_string(), l.sid.clone()]);
+        }
+        if let Some(m) = fval(&l.args, &["--model"]).filter(|v| !v.is_empty()) {
+            a.extend(["--model".to_string(), m]);
+        }
+        if byp {
+            a.push("--allow-dangerously-skip-permissions".into());
+        }
+        a.extend(["--permission-mode".to_string(), mode.to_string()]);
+        a
     }
 
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
     pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<String>) {
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let to = r.as_ref().ok().and_then(|o| {
+            moved(o, &self.session_id(), |id| {
+                std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists()
+            })
+        });
+        if let (Some(id), Some(l)) = (&to, &mut self.lv) {
+            l.sid = id.clone();
+        }
         if self.session_id().is_empty() {
             self.lcmd("clear");
         } else {
@@ -4001,9 +4051,27 @@ mod queue_tests {
     }
 
     #[test]
+    fn branch_output_names_the_new_session() {
+        let a = "30187420-b158-4e51-bcf6-dd2cc2b20f21";
+        let b = "83a32a14-9d5d-49ae-af09-b2ede8890b8b";
+        let out = format!(
+            "Branched session. You're now in the new one ({a}). Back to the original:\n{b}, or claude -r {b}"
+        );
+        assert_eq!(moved(&out, b, |_| true).as_deref(), Some(a));
+        assert_eq!(moved(&out, b, |x| x != a), None);
+        let wrapped = format!("now in the new one ({}\n     {})", &a[..20], &a[20..]);
+        assert_eq!(moved(&wrapped, b, |_| true).as_deref(), Some(a));
+        assert_eq!(moved("Session color set to: cyan", b, |_| true), None);
+    }
+
+    #[test]
     fn interactive_only_commands_go_to_claude_code() {
         let (mut a, _c) = fake();
         assert!(a.cmds().iter().any(|c| c.0 == "memory"));
+        a.busy = true;
+        a.lcmd("login");
+        assert!(a.ext.is_none());
+        a.busy = false;
         a.lcmd("login");
         assert_eq!(a.ext.as_deref(), Some("login"));
         a.ext = None;
