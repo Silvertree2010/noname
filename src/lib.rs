@@ -4559,6 +4559,8 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         return dump(&mut v, &args[2..]);
     }
     sys::on_close(bye);
+    #[cfg(unix)]
+    sys::on_hard(live::killnow);
     sys::title_keep();
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4576,7 +4578,10 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         restore_logged();
         sys::opacity_back();
         sys::log_panic_to(&sys::panic_log(), &p.to_string());
-        eprintln!("noname: panic saved to {}", sys::panic_log().display());
+        warn(format_args!(
+            "noname: panic saved to {}",
+            sys::panic_log().display()
+        ));
         hook(p)
     }));
     if std::env::var("NONAME_MOCK").is_err() {
@@ -4592,7 +4597,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     sys::opacity_back();
     match r {
         Err(e) => {
-            eprintln!("noname: {e}");
+            warn(format_args!("noname: {e}"));
             std::process::exit(1);
         }
         Ok(sid) => {
@@ -5143,6 +5148,9 @@ static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// Signal handler (ctrl+c as a real SIGINT, SIGTERM, terminal closed): restore the
 /// terminal first, otherwise mouse tracking stays on and the shell fills with mouse codes.
 fn bye() {
+    // the children go first and on their own thread: giving back a terminal that was just closed
+    // can block in the write, and the two second exit timer would end noname before they are killed
+    let k = std::thread::spawn(live::killall);
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
     let _g = o.lock();
@@ -5153,7 +5161,9 @@ fn bye() {
     {
         let _ = writeln!(io::stdout(), "resume this session:  noname -r {s}");
     }
-    live::killall();
+    if k.join().is_err() {
+        warn(format_args!("noname: stopping the engines panicked"));
+    }
 }
 
 fn selnorm(s: (u16, u16, u16, u16)) -> ((u16, u16), (u16, u16)) {
@@ -5876,10 +5886,17 @@ mod settings_tests {
 /// True while noname has the terminal (raw mode, alternate screen, pushed title and keys).
 static TERM_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Prints `m` on stderr. Unlike `eprintln!` it does not panic when stderr is a terminal that was
+/// just closed: a panic there, inside the panic hook or the close handler, would abort noname
+/// before it stopped its child processes.
+fn warn(m: std::fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "{m}");
+}
+
 /// `restore()` for places that cannot return the error: reports it on stderr.
 fn restore_logged() {
     if let Err(e) = restore() {
-        eprintln!("noname: cannot restore the terminal: {e}");
+        warn(format_args!("noname: cannot restore the terminal: {e}"));
     }
 }
 

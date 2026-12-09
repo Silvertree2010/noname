@@ -368,6 +368,14 @@ pub(crate) fn killall() {
     }
 }
 
+/// Kills every child process group at once with SIGKILL, for an exit that cannot wait.
+#[cfg(unix)]
+pub(crate) fn killnow() {
+    for k in KIDS.lock().map(|k| k.clone()).unwrap_or_default() {
+        crate::sys::kill(k);
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn track_pid(id: i32) {
     if let Ok(mut k) = KIDS.lock() {
